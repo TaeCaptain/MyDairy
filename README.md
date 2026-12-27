@@ -28,3 +28,10 @@ cp .env.example .env
 # 4. Run test suite
 .venv/bin/pytest -v
 ```
+
+## Cloud Deployment & iPhone PWA
+
+MyGym Diary is ready for containerized cloud deployment with **Supabase PostgreSQL** (including Session Pooler `:5432` and Transaction Pooler `:6543`) on **Render** (`render.yaml`) or **Railway** (`railway.json`) via the included `Dockerfile`.
+
+- **Step-by-step Thai Deployment & iPhone Safari PWA Guide:** See [`DEPLOY_IPHONE_CLOUD.md`](./DEPLOY_IPHONE_CLOUD.md)
+- **Container Health Check:** `GET /api/v1/health` → `{"status": "ok", "database": "connected"}`

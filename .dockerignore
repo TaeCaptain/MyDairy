@@ -1,0 +1,30 @@
+# Version control & editor artifacts
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+
+# Virtual environments & Python caches
+.venv
+venv
+__pycache__
+**/__pycache__
+*.pyc
+*.py[cod]
+*$py.class
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Environment secrets & local database files
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+
+# Tests & deployment guides not needed in runtime container
+tests
+DEPLOY_IPHONE_CLOUD.md

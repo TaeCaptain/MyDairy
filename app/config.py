@@ -87,7 +87,13 @@ class Settings(BaseSettings):
 
     @property
     def frontend_dir(self) -> Path:
-        return Path(__file__).resolve().parent.parent / "frontend"
+        repo_frontend = Path(__file__).resolve().parent.parent / "frontend"
+        if repo_frontend.is_dir():
+            return repo_frontend
+        cwd_frontend = Path.cwd() / "frontend"
+        if cwd_frontend.is_dir():
+            return cwd_frontend
+        return repo_frontend
 
 
 @lru_cache

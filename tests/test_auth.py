@@ -325,4 +325,102 @@ def test_database_url_normalization() -> None:
         normalize_database_url("postgresql+psycopg://user:pw@localhost:5432/mygym")
         == "postgresql+psycopg://user:pw@localhost:5432/mygym"
     )
+    # Strips pgbouncer=true while preserving sslmode=require and other libpq params
+    assert (
+        normalize_database_url(
+            "postgres://postgres.proj:pw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres"
+            "?pgbouncer=true&sslmode=require"
+        )
+        == "postgresql+psycopg://postgres.proj:pw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres"
+        "?sslmode=require"
+    )
+    assert (
+        normalize_database_url(
+            "postgresql://user:pw@db.example.com:6543/mygym?PGBOUNCER=true"
+        )
+        == "postgresql+psycopg://user:pw@db.example.com:6543/mygym"
+    )
+    assert (
+        normalize_database_url(
+            "postgresql://user:pw@db.example.com:5432/mygym?sslmode=require&pgbouncer=true&connect_timeout=10"
+        )
+        == "postgresql+psycopg://user:pw@db.example.com:5432/mygym?sslmode=require&connect_timeout=10"
+    )
+
+
+def test_supabase_pooler_detection_and_engine_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import database as db_mod
+
+    # Detection helper
+    assert db_mod.is_supabase_transaction_pooler(
+        "postgresql://postgres.ref:pw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres"
+    ) is True
+    assert db_mod.is_supabase_transaction_pooler(
+        "postgresql://postgres.ref:pw@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres"
+    ) is True
+    assert db_mod.is_supabase_transaction_pooler(
+        "postgresql://user:pw@pgbouncer.internal:6543/mygym"
+    ) is True
+    assert db_mod.is_supabase_transaction_pooler(
+        "postgresql://user:pw@pgbouncer.internal:5432/mygym?pgbouncer=true&sslmode=require"
+    ) is True
+    assert db_mod.is_supabase_transaction_pooler(
+        "postgresql://user:pw@db.example.com:5432/mygym?sslmode=require"
+    ) is False
+    assert db_mod.is_supabase_transaction_pooler("sqlite:///./test.db") is False
+
+    # SQLite engine kwargs
+    assert db_mod.build_engine_kwargs("sqlite:///./test.db") == {
+        "future": True,
+        "connect_args": {"check_same_thread": False},
+    }
+
+    # Standard PostgreSQL engine kwargs (no prepare_threshold override)
+    assert db_mod.build_engine_kwargs(
+        "postgresql://user:pw@db.example.com:5432/mygym?sslmode=require"
+    ) == {
+        "future": True,
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+    }
+
+    # Verify create_db_engine strips pgbouncer=true from URL while STILL disabling prepared statements
+    captured: dict[str, object] = {}
+
+    def _fake_create_engine(url: str, **kwargs: object) -> object:
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr(db_mod, "create_engine", _fake_create_engine)
+
+    db_mod.create_db_engine(
+        "postgres://postgres.ref:pw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres"
+        "?pgbouncer=true&sslmode=require"
+    )
+    assert captured["url"] == (
+        "postgresql+psycopg://postgres.ref:pw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres"
+        "?sslmode=require"
+    )
+    assert captured["kwargs"] == {
+        "future": True,
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+        "connect_args": {"prepare_threshold": None},
+    }
+
+    # Custom host with port 5432 + ?pgbouncer=true must STILL set prepare_threshold=None
+    captured.clear()
+    db_mod.create_db_engine(
+        "postgresql://user:pw@pgbouncer.internal:5432/mygym?pgbouncer=true&sslmode=require"
+    )
+    assert captured["url"] == (
+        "postgresql+psycopg://user:pw@pgbouncer.internal:5432/mygym?sslmode=require"
+    )
+    assert captured["kwargs"] == {
+        "future": True,
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+        "connect_args": {"prepare_threshold": None},
+    }
 
