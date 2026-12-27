@@ -3,14 +3,39 @@
  */
 
 export const PREFS_STORAGE_KEY = 'mygym_standalone_v1_ui_prefs';
+export const NOTIFIED_PLANS_STORAGE_KEY = 'mygym_standalone_notified_plans_v1';
 
 export const STORAGE_KEYS = {
   PROFILE: 'mygym_standalone_v1_profile',
   MEMBERSHIP: 'mygym_standalone_v1_membership',
+  MEMBERSHIPS: 'mygym_standalone_v2_memberships',
   CHECKINS: 'mygym_standalone_v1_checkins',
+  SCHEDULED_PLANS: 'mygym_standalone_v2_scheduled_plans',
 };
 
 export const VALID_VENUES = ['gym', 'non_gym'];
+
+export const VALID_REMINDER_MODES = ['both', 'night_before', 'same_day', 'none'];
+
+export const VALID_PLAN_STATUSES = ['planned', 'completed', 'skipped'];
+
+export const REMINDER_MODES = [
+  { key: 'both', label: 'คืนก่อน + วันนั้น', shortLabel: 'ทั้ง 2 ช่วง' },
+  { key: 'night_before', label: 'คืนก่อนหน้า', shortLabel: 'คืนก่อน' },
+  { key: 'same_day', label: 'ก่อนเวลาวันนั้น', shortLabel: 'วันนั้น' },
+  { key: 'none', label: 'ไม่แจ้งเตือน', shortLabel: 'ปิดเตือน' },
+];
+
+export const REMINDER_MODE_MAP = Object.fromEntries(REMINDER_MODES.map((m) => [m.key, m]));
+
+export const SAME_DAY_LEAD_PRESETS = [15, 30, 60, 120];
+
+export const SAME_DAY_LEAD_OPTIONS = [
+  { minutes: 15, label: '15 นาที' },
+  { minutes: 30, label: '30 นาที' },
+  { minutes: 60, label: '1 ชม.' },
+  { minutes: 120, label: '2 ชม.' },
+];
 
 export const ALL_CATEGORIES = [
   'weight_training',
@@ -178,4 +203,11 @@ export const CURRENCY_SYMBOLS = {
   SGD: 'S$',
 };
 
-export const DURATION_PRESETS = [30, 45, 60, 90];
+export const DURATION_PRESETS = [30, 60, 120, 180];
+
+export const DURATION_PRESET_OPTIONS = [
+  { minutes: 30, label: '30 นาที' },
+  { minutes: 60, label: '1 ชม.' },
+  { minutes: 120, label: '2 ชม.' },
+  { minutes: 180, label: '3 ชม.' },
+];

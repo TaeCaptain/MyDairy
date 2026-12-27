@@ -20,6 +20,10 @@ WorkoutCategory = Literal[
     "outdoor_sport",
 ]
 AlertSeverity = Literal["info", "warning", "success"]
+ReminderMode = Literal["same_day", "night_before", "both", "none"]
+PlanStatus = Literal["planned", "completed", "skipped"]
+
+HHMM_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
 
 ALL_CATEGORIES: tuple[WorkoutCategory, ...] = (
     "weight_training",
@@ -44,6 +48,21 @@ CATEGORY_LABELS: dict[str, str] = {
 VENUE_LABELS: dict[str, str] = {
     "gym": "Gym",
     "non_gym": "Non-Gym",
+}
+
+THAI_CATEGORY_LABELS: dict[str, str] = {
+    "weight_training": "เวทเทรนนิ่ง",
+    "running": "วิ่ง",
+    "cardio": "คาร์ดิโอ / HIIT",
+    "class": "คลาส / โยคะ",
+    "swimming": "ว่ายน้ำ",
+    "climbing": "ปีนผา",
+    "outdoor_sport": "กีฬากลางแจ้ง",
+}
+
+THAI_VENUE_LABELS: dict[str, str] = {
+    "gym": "ในยิม",
+    "non_gym": "นอกยิม",
 }
 
 
@@ -134,7 +153,44 @@ class AuthResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Membership & Planner Schemas
+# Shared Text / List Normalizers
+# ---------------------------------------------------------------------------
+
+
+def _clean_tags(tags: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        tag = raw.strip()
+        if not tag:
+            continue
+        if len(tag) > 40:
+            raise ValueError("Each workout tag must be at most 40 characters")
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(tag)
+    return cleaned
+
+
+def _clean_locations(locations: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in locations:
+        loc = raw.strip()
+        if not loc:
+            continue
+        if len(loc) > 120:
+            raise ValueError("Each location must be at most 120 characters")
+        key = loc.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(loc)
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Membership, Multi-Membership, Favorites & Planner Schemas
 # ---------------------------------------------------------------------------
 
 
@@ -156,6 +212,134 @@ class PlannedSession(BaseModel):
         return cleaned or None
 
 
+class FavoritePreset(BaseModel):
+    id: str = Field(
+        default_factory=lambda: str(uuid.uuid4()),
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]{1,64}$",
+    )
+    label: str = Field(..., min_length=1, max_length=80)
+    venue_type: VenueType = "gym"
+    membership_id: str | None = Field(default=None, max_length=36)
+    category: WorkoutCategory = "weight_training"
+    location_name: str | None = Field(default=None, max_length=120)
+    duration_minutes: int | None = Field(default=None, ge=1, le=1440)
+    workout_tags: list[str] = Field(default_factory=list, max_length=20)
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("label")
+    @classmethod
+    def strip_label(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("label must not be blank")
+        return cleaned
+
+    @field_validator("membership_id", "location_name", "note")
+    @classmethod
+    def normalize_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("workout_tags")
+    @classmethod
+    def normalize_tags(cls, value: list[str]) -> list[str]:
+        return _clean_tags(value)
+
+    @model_validator(mode="after")
+    def enforce_non_gym_membership(self) -> FavoritePreset:
+        if self.venue_type == "non_gym":
+            self.membership_id = None
+        return self
+
+
+class GymMembershipCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    total_cost: float = Field(..., ge=0, allow_inf_nan=False)
+    currency: str = Field(default="THB", min_length=1, max_length=8)
+    start_date: date
+    end_date: date
+    target_cost_per_visit: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    locations: list[str] = Field(default_factory=list, max_length=50)
+    default_category: WorkoutCategory | None = None
+    is_active: bool = True
+
+    @field_validator("name", "currency")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must not be blank")
+        return cleaned
+
+    @field_validator("locations")
+    @classmethod
+    def normalize_locations(cls, value: list[str]) -> list[str]:
+        return _clean_locations(value)
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> GymMembershipCreate:
+        if self.end_date < self.start_date:
+            raise ValueError("end_date must be greater than or equal to start_date")
+        return self
+
+
+class GymMembershipUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    total_cost: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    currency: str | None = Field(default=None, min_length=1, max_length=8)
+    start_date: date | None = None
+    end_date: date | None = None
+    target_cost_per_visit: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    locations: list[str] | None = Field(default=None, max_length=50)
+    default_category: WorkoutCategory | None = None
+    is_active: bool | None = None
+
+    @field_validator("name", "currency")
+    @classmethod
+    def strip_optional_required_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must not be blank")
+        return cleaned
+
+    @field_validator("locations")
+    @classmethod
+    def normalize_locations(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _clean_locations(value)
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> GymMembershipUpdate:
+        if self.start_date is not None and self.end_date is not None and self.end_date < self.start_date:
+            raise ValueError("end_date must be greater than or equal to start_date")
+        return self
+
+
+class GymMembershipOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    user_id: str
+    name: str
+    total_cost: float
+    currency: str
+    start_date: date
+    end_date: date
+    target_cost_per_visit: float | None
+    locations: list[str]
+    default_category: WorkoutCategory | None
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
 class MembershipUpdate(BaseModel):
     is_gym_member: bool = True
     gym_name: str = Field(default="My Gym", min_length=1, max_length=120)
@@ -168,6 +352,14 @@ class MembershipUpdate(BaseModel):
     planned_sessions: list[PlannedSession] = Field(default_factory=list, max_length=50)
     inactivity_alert_days: int = Field(..., ge=1, le=30)
     rest_mode_until: date | None = None
+    saved_locations: list[str] | None = Field(default=None, max_length=50)
+    favorites: list[FavoritePreset] | None = Field(default=None, max_length=30)
+    reminder_night_before_time: str | None = Field(
+        default=None,
+        pattern=HHMM_PATTERN,
+        description="24h HH:MM for night-before reminder",
+    )
+    reminder_same_day_lead_minutes: int | None = Field(default=None, ge=0, le=720)
 
     @field_validator("gym_name", "currency")
     @classmethod
@@ -176,6 +368,13 @@ class MembershipUpdate(BaseModel):
         if not cleaned:
             raise ValueError("Field must not be blank")
         return cleaned
+
+    @field_validator("saved_locations")
+    @classmethod
+    def normalize_saved_locations(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _clean_locations(value)
 
     @model_validator(mode="after")
     def validate_date_range(self) -> MembershipUpdate:
@@ -200,6 +399,11 @@ class MembershipOut(BaseModel):
     planned_sessions: list[PlannedSession]
     inactivity_alert_days: int
     rest_mode_until: date | None
+    saved_locations: list[str] = Field(default_factory=list)
+    favorites: list[FavoritePreset] = Field(default_factory=list)
+    reminder_night_before_time: str = "20:00"
+    reminder_same_day_lead_minutes: int = 60
+    memberships: list[GymMembershipOut] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -207,22 +411,6 @@ class MembershipOut(BaseModel):
 # ---------------------------------------------------------------------------
 # Check-In Schemas
 # ---------------------------------------------------------------------------
-
-
-def _clean_tags(tags: list[str]) -> list[str]:
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for raw in tags:
-        tag = raw.strip()
-        if not tag:
-            continue
-        if len(tag) > 40:
-            raise ValueError("Each workout tag must be at most 40 characters")
-        key = tag.lower()
-        if key not in seen:
-            seen.add(key)
-            cleaned.append(tag)
-    return cleaned
 
 
 class CheckInCreate(BaseModel):
@@ -234,13 +422,14 @@ class CheckInCreate(BaseModel):
     )
     checkin_date: date | None = None
     venue_type: VenueType = "gym"
+    membership_id: str | None = Field(default=None, max_length=36)
     category: WorkoutCategory = "weight_training"
     location_name: str | None = Field(default=None, max_length=120)
     workout_tags: list[str] = Field(default_factory=list, max_length=20)
     duration_minutes: int | None = Field(default=None, gt=0, le=1440)
     note: str | None = Field(default=None, max_length=1000)
 
-    @field_validator("location_name", "note")
+    @field_validator("membership_id", "location_name", "note")
     @classmethod
     def strip_optional(cls, value: str | None) -> str | None:
         if value is None:
@@ -257,13 +446,14 @@ class CheckInCreate(BaseModel):
 class CheckInUpdate(BaseModel):
     checkin_date: date | None = None
     venue_type: VenueType | None = None
+    membership_id: str | None = Field(default=None, max_length=36)
     category: WorkoutCategory | None = None
     location_name: str | None = Field(default=None, max_length=120)
     workout_tags: list[str] | None = Field(default=None, max_length=20)
     duration_minutes: int | None = Field(default=None, gt=0, le=1440)
     note: str | None = Field(default=None, max_length=1000)
 
-    @field_validator("location_name", "note")
+    @field_validator("membership_id", "location_name", "note")
     @classmethod
     def strip_optional(cls, value: str | None) -> str | None:
         if value is None:
@@ -287,6 +477,8 @@ class CheckInOut(BaseModel):
     client_uuid: str
     checkin_date: date
     venue_type: VenueType
+    membership_id: str | None = None
+    membership_name: str | None = None
     category: WorkoutCategory
     location_name: str | None
     workout_tags: list[str]
@@ -294,6 +486,140 @@ class CheckInOut(BaseModel):
     note: str | None
     created_at: datetime
     updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Scheduled Future Workout Plan Schemas (v2.1)
+# ---------------------------------------------------------------------------
+
+
+class ScheduledPlanCreate(BaseModel):
+    plan_date: date
+    plan_time: str = Field(default="18:00", pattern=HHMM_PATTERN, description="24h HH:MM")
+    venue_type: VenueType = "gym"
+    membership_id: str | None = Field(default=None, max_length=36)
+    category: WorkoutCategory = "weight_training"
+    location_name: str | None = Field(default=None, max_length=120)
+    duration_minutes: int | None = Field(default=None, ge=1, le=1440)
+    workout_tags: list[str] = Field(default_factory=list, max_length=20)
+    note: str | None = Field(default=None, max_length=1000)
+    reminder_mode: ReminderMode = "both"
+
+    @field_validator("membership_id", "location_name", "note")
+    @classmethod
+    def strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("workout_tags")
+    @classmethod
+    def normalize_tags(cls, value: list[str]) -> list[str]:
+        return _clean_tags(value)
+
+    @model_validator(mode="after")
+    def enforce_non_gym_membership(self) -> ScheduledPlanCreate:
+        if self.venue_type == "non_gym":
+            self.membership_id = None
+        return self
+
+
+class ScheduledPlanUpdate(BaseModel):
+    plan_date: date | None = None
+    plan_time: str | None = Field(default=None, pattern=HHMM_PATTERN, description="24h HH:MM")
+    venue_type: VenueType | None = None
+    membership_id: str | None = Field(default=None, max_length=36)
+    category: WorkoutCategory | None = None
+    location_name: str | None = Field(default=None, max_length=120)
+    duration_minutes: int | None = Field(default=None, ge=1, le=1440)
+    workout_tags: list[str] | None = Field(default=None, max_length=20)
+    note: str | None = Field(default=None, max_length=1000)
+    reminder_mode: ReminderMode | None = None
+    status: PlanStatus | None = None
+
+    @field_validator("membership_id", "location_name", "note")
+    @classmethod
+    def strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("workout_tags")
+    @classmethod
+    def normalize_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _clean_tags(value)
+
+    @field_validator("status")
+    @classmethod
+    def reject_direct_completed(cls, value: PlanStatus | None) -> PlanStatus | None:
+        if value == "completed":
+            raise ValueError(
+                "Use POST /api/v1/plans/{plan_id}/checkin to mark a scheduled plan as completed."
+            )
+        return value
+
+
+class ScheduledPlanCheckInRequest(BaseModel):
+    client_uuid: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]{1,64}$",
+    )
+    checkin_date: date | None = None
+    venue_type: VenueType | None = None
+    membership_id: str | None = Field(default=None, max_length=36)
+    category: WorkoutCategory | None = None
+    location_name: str | None = Field(default=None, max_length=120)
+    duration_minutes: int | None = Field(default=None, ge=1, le=1440)
+    workout_tags: list[str] | None = Field(default=None, max_length=20)
+    note: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("membership_id", "location_name", "note")
+    @classmethod
+    def strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("workout_tags")
+    @classmethod
+    def normalize_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _clean_tags(value)
+
+
+class ScheduledPlanOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    user_id: str
+    plan_date: date
+    plan_time: str
+    venue_type: VenueType
+    membership_id: str | None = None
+    membership_name: str | None = None
+    category: WorkoutCategory
+    location_name: str | None
+    duration_minutes: int | None
+    workout_tags: list[str]
+    note: str | None
+    reminder_mode: ReminderMode
+    status: PlanStatus
+    completed_checkin_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ScheduledPlanCheckInOut(BaseModel):
+    plan: ScheduledPlanOut
+    checkin: CheckInOut
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +684,34 @@ class MonthlyTrendItem(BaseModel):
     cumulative_cost_per_visit: float | None
 
 
+class MembershipRoiOut(BaseModel):
+    membership_id: str
+    name: str
+    is_active: bool
+    locations: list[str]
+    default_category: WorkoutCategory | None
+    total_cost: float
+    currency: str
+    start_date: date
+    end_date: date
+    target_cost_per_visit: float | None
+    gym_visits_in_period: int
+    current_cost_per_visit: float | None
+    next_visit_cost_per_visit: float
+    savings_on_next_visit: float | None
+    target_visits_needed: int | None
+    visits_remaining_to_target: int | None
+    days_total: int
+    days_elapsed: int
+    days_remaining: int
+    time_progress_pct: float
+    visit_progress_pct: float | None
+    projected_annual_visits: float | None
+    projected_cost_per_visit: float | None
+    required_weekly_gym_pace: float | None
+    monthly_trend: list[MonthlyTrendItem]
+
+
 class HeatmapDayItem(BaseModel):
     date: date
     count: int
@@ -378,6 +732,7 @@ class AnalyticsSummary(BaseModel):
     as_of_date: date
     timezone: str
     membership_roi: MembershipROISummary
+    memberships_roi: list[MembershipRoiOut] = Field(default_factory=list)
     overall_stats: OverallStatsSummary
     category_breakdown: list[CategoryBreakdownItem]
     monthly_trend: list[MonthlyTrendItem]
@@ -385,6 +740,9 @@ class AnalyticsSummary(BaseModel):
     heatmap_start_date: date
     heatmap_end_date: date
     smart_alerts: list[SmartAlertItem]
+
+
+AnalyticsSummaryOut = AnalyticsSummary
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +762,12 @@ class GoogleCalendarLinkItem(BaseModel):
 
 
 class ExportBackupOut(BaseModel):
+    schema_version: int = 2
     exported_at: datetime
     user: UserOut
     membership: MembershipOut
+    memberships: list[GymMembershipOut] = Field(default_factory=list)
+    saved_locations: list[str] = Field(default_factory=list)
+    favorites: list[FavoritePreset] = Field(default_factory=list)
     checkins: list[CheckInOut]
+    scheduled_plans: list[ScheduledPlanOut] = Field(default_factory=list)

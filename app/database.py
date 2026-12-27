@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -111,12 +111,67 @@ engine = create_db_engine(settings.DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
 
 
+def _run_lightweight_migrations(resolved_engine: Engine) -> None:
+    """Idempotently add v2 columns and indexes to pre-existing SQLite/PostgreSQL schemas."""
+    inspector = inspect(resolved_engine)
+    table_names = set(inspector.get_table_names())
+    is_postgres = resolved_engine.dialect.name == "postgresql"
+    json_default = "'[]'::json" if is_postgres else "'[]'"
+
+    statements: list[str] = []
+
+    if "membership_plans" in table_names:
+        plan_cols = {col["name"] for col in inspector.get_columns("membership_plans")}
+        if "saved_locations" not in plan_cols:
+            statements.append(
+                f"ALTER TABLE membership_plans ADD COLUMN saved_locations JSON NOT NULL DEFAULT {json_default}"
+            )
+        if "favorites" not in plan_cols:
+            statements.append(
+                f"ALTER TABLE membership_plans ADD COLUMN favorites JSON NOT NULL DEFAULT {json_default}"
+            )
+        if "reminder_night_before_time" not in plan_cols:
+            statements.append(
+                "ALTER TABLE membership_plans ADD COLUMN reminder_night_before_time VARCHAR(5) NOT NULL DEFAULT '20:00'"
+            )
+        if "reminder_same_day_lead_minutes" not in plan_cols:
+            statements.append(
+                "ALTER TABLE membership_plans ADD COLUMN reminder_same_day_lead_minutes INTEGER NOT NULL DEFAULT 60"
+            )
+
+    if "checkins" in table_names:
+        checkin_cols = {col["name"] for col in inspector.get_columns("checkins")}
+        if "membership_id" not in checkin_cols:
+            statements.append(
+                "ALTER TABLE checkins ADD COLUMN membership_id VARCHAR(36) NULL "
+                "REFERENCES gym_memberships(id) ON DELETE SET NULL"
+            )
+
+        existing_indexes = {idx["name"] for idx in inspector.get_indexes("checkins")}
+        if "ix_checkins_membership_id" not in existing_indexes:
+            statements.append(
+                "CREATE INDEX IF NOT EXISTS ix_checkins_membership_id ON checkins (membership_id)"
+            )
+        if "ix_checkins_user_membership_date" not in existing_indexes:
+            statements.append(
+                "CREATE INDEX IF NOT EXISTS ix_checkins_user_membership_date "
+                "ON checkins (user_id, membership_id, checkin_date)"
+            )
+
+    if statements:
+        with resolved_engine.begin() as conn:
+            for stmt in statements:
+                conn.execute(text(stmt))
+
+
 def init_db(target_engine: Engine | None = None) -> None:
-    """Create database tables if they do not yet exist."""
+    """Create database tables if they do not yet exist and apply safe v2 migrations."""
     # Import models so metadata is populated before create_all.
     import app.models  # noqa: F401
 
-    Base.metadata.create_all(bind=target_engine or engine)
+    resolved_engine = target_engine or engine
+    Base.metadata.create_all(bind=resolved_engine)
+    _run_lightweight_migrations(resolved_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

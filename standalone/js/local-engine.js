@@ -1,17 +1,20 @@
 /**
- * MyGym Diary — Zero-Server Offline-First Local Engine
- * Mirrors app/services/analytics.py & app/services/calendar_export.py 100% client-side.
- * Persists data in localStorage under versioned keys (mygym_standalone_v1_*).
+ * MyGym Diary v2 — Zero-Server Offline-First Local Engine
+ * Mirrors app/services/analytics.py, app/services/membership.py & app/services/calendar_export.py 100% client-side.
+ * Persists data in localStorage with automatic zero-data-loss v1 -> v2 migration.
  */
 
 import {
   ALL_CATEGORIES,
   EN_CATEGORY_LABELS,
   EN_VENUE_LABELS,
+  NOTIFIED_PLANS_STORAGE_KEY,
   PREFS_STORAGE_KEY,
   STORAGE_KEYS,
   THAI_CATEGORY_LABELS,
   THAI_VENUE_LABELS,
+  VALID_PLAN_STATUSES,
+  VALID_REMINDER_MODES,
   VALID_VENUES,
 } from './constants.js';
 import {
@@ -28,6 +31,8 @@ import {
 export const localEngine = (() => {
   const CATEGORY_SET = new Set(ALL_CATEGORIES);
   const VENUE_SET = new Set(VALID_VENUES);
+  const REMINDER_MODE_SET = new Set(VALID_REMINDER_MODES);
+  const PLAN_STATUS_SET = new Set(VALID_PLAN_STATUSES);
   const CATEGORY_ORDER = Object.fromEntries(ALL_CATEGORIES.map((c, idx) => [c, idx]));
   const RFC5545_BYDAY = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
   const CLIENT_UUID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -36,6 +41,10 @@ export const localEngine = (() => {
   const CSV_FORMULA_TRIGGER_CHARS = ['=', '+', '-', '@'];
   const MAX_IMPORT_BYTES = 10 * 1024 * 1024; // 10 MB safety cap
   const MAX_CHECKINS_IMPORT = 20000;
+  const MAX_SCHEDULED_PLANS_IMPORT = 5000;
+  const MAX_MEMBERSHIPS = 50;
+  const MAX_LOCATIONS = 50;
+  const MAX_FAVORITES = 30;
 
   // Fallback in-memory store if localStorage is blocked (e.g., restricted iframe)
   const memoryFallback = new Map();
@@ -140,6 +149,10 @@ export const localEngine = (() => {
       planned_sessions: [],
       inactivity_alert_days: 4,
       rest_mode_until: null,
+      saved_locations: [],
+      favorites: [],
+      reminder_night_before_time: '20:00',
+      reminder_same_day_lead_minutes: 60,
       created_at: nowIso,
       updated_at: nowIso,
     };
@@ -168,6 +181,34 @@ export const localEngine = (() => {
       if (!seen.has(key)) {
         seen.add(key);
         cleaned.push(tag);
+      }
+    }
+    return cleaned;
+  }
+
+  function cleanLocations(rawLocations) {
+    if (rawLocations === null || rawLocations === undefined) return [];
+    if (!Array.isArray(rawLocations)) {
+      throw new Error('รายการสถานที่ต้องเป็นรูปแบบ Array');
+    }
+    if (rawLocations.length > MAX_LOCATIONS) {
+      throw new Error(`บันทึกสถานที่ได้สูงสุด ${MAX_LOCATIONS} รายการ`);
+    }
+    const cleaned = [];
+    const seen = new Set();
+    for (const raw of rawLocations) {
+      if (typeof raw !== 'string') {
+        throw new Error('ชื่อสถานที่แต่ละรายการต้องเป็นข้อความ');
+      }
+      const loc = raw.trim();
+      if (!loc) continue;
+      if (loc.length > 120) {
+        throw new Error('ชื่อสถานที่ต้องมีความยาวไม่เกิน 120 ตัวอักษร');
+      }
+      const key = loc.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        cleaned.push(loc);
       }
     }
     return cleaned;
@@ -212,15 +253,15 @@ export const localEngine = (() => {
         throw new Error('รูปแบบรายการในตารางออกกำลังกายไม่ถูกต้อง');
       }
       let id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : generateUUID();
-      if (id.length > 64) {
-        throw new Error('รหัสรายการตารางออกกำลังกายยาวเกินกำหนด');
+      if (!CLIENT_UUID_RE.test(id)) {
+        throw new Error('รหัสรายการตารางออกกำลังกายไม่ถูกต้อง');
       }
       if (seenIds.has(id)) {
         id = generateUUID();
       }
       seenIds.add(id);
 
-      const weekday = Number(item.weekday);
+      const weekday = parseStrictNumber(item.weekday);
       if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) {
         throw new Error('วันในสัปดาห์ต้องอยู่ระหว่าง 0 (จันทร์) ถึง 6 (อาทิตย์)');
       }
@@ -256,7 +297,215 @@ export const localEngine = (() => {
     return result;
   }
 
-  function validateMembershipPayload(payload, existing = null, { isImport = false } = {}) {
+  function validateFavoriteItem(payload, { validMembershipIds = null, isImport = false } = {}) {
+    if (!isPlainObject(payload)) {
+      throw new Error('รูปแบบรายการทางลัด (Favorite) ไม่ถูกต้อง');
+    }
+
+    let id;
+    if (payload.id === undefined || payload.id === null || payload.id === '') {
+      id = generateUUID();
+    } else if (typeof payload.id === 'string' && CLIENT_UUID_RE.test(payload.id.trim())) {
+      id = payload.id.trim();
+    } else {
+      throw new Error('รหัสทางลัด (favorite id) ไม่ถูกต้อง');
+    }
+
+    if (typeof payload.label !== 'string' || !payload.label.trim()) {
+      throw new Error('กรุณาระบุชื่อทางลัด');
+    }
+    const label = payload.label.trim();
+    if (label.length > 80) {
+      throw new Error('ชื่อทางลัดต้องมีความยาวไม่เกิน 80 ตัวอักษร');
+    }
+
+    const venueType = payload.venue_type ?? (isImport ? null : 'gym');
+    if (typeof venueType !== 'string' || !VENUE_SET.has(venueType)) {
+      throw new Error('ประเภทสถานที่ในทางลัดต้องเป็น gym หรือ non_gym');
+    }
+
+    let membershipId = null;
+    if (venueType === 'gym') {
+      const rawMsId = payload.membership_id;
+      if (rawMsId !== null && rawMsId !== undefined && rawMsId !== '') {
+        if (typeof rawMsId !== 'string' || !CLIENT_UUID_RE.test(rawMsId.trim())) {
+          throw new Error('รหัสสมาชิกในทางลัดไม่ถูกต้อง');
+        }
+        const trimmedMsId = rawMsId.trim();
+        if (!validMembershipIds || validMembershipIds.has(trimmedMsId)) {
+          membershipId = trimmedMsId;
+        }
+      }
+    }
+
+    const category = payload.category ?? (isImport ? null : 'weight_training');
+    if (typeof category !== 'string' || !CATEGORY_SET.has(category)) {
+      throw new Error('ประเภทกีฬาในทางลัดไม่ถูกต้อง');
+    }
+
+    const locationName = normalizeOptionalString(payload.location_name, 120, 'ชื่อสถานที่ในทางลัด');
+
+    let durationMinutes = null;
+    if (
+      payload.duration_minutes !== null &&
+      payload.duration_minutes !== undefined &&
+      (isImport || payload.duration_minutes !== '')
+    ) {
+      const dur = parseStrictNumber(payload.duration_minutes);
+      if (!Number.isInteger(dur) || dur < 1 || dur > 1440) {
+        throw new Error('ระยะเวลาในทางลัดต้องเป็นจำนวนเต็มระหว่าง 1 ถึง 1,440 นาที');
+      }
+      durationMinutes = dur;
+    }
+
+    const workoutTags = cleanTags(payload.workout_tags);
+    const note = normalizeOptionalString(payload.note, 500, 'โน้ตในทางลัด');
+
+    return {
+      id,
+      label,
+      venue_type: venueType,
+      membership_id: membershipId,
+      category,
+      location_name: locationName,
+      duration_minutes: durationMinutes,
+      workout_tags: workoutTags,
+      note,
+    };
+  }
+
+  function validateFavorites(rawFavorites, { validMembershipIds = null, isImport = false } = {}) {
+    if (rawFavorites === null || rawFavorites === undefined) return [];
+    if (!Array.isArray(rawFavorites)) {
+      throw new Error('รายการทางลัดต้องเป็นรูปแบบ Array');
+    }
+    if (rawFavorites.length > MAX_FAVORITES) {
+      throw new Error(`บันทึกทางลัดได้สูงสุด ${MAX_FAVORITES} รายการ`);
+    }
+
+    const result = [];
+    const seenIds = new Set();
+    for (let i = 0; i < rawFavorites.length; i += 1) {
+      let clean;
+      try {
+        clean = validateFavoriteItem(rawFavorites[i], { validMembershipIds, isImport });
+      } catch (err) {
+        throw new Error(`ทางลัดลำดับที่ ${i + 1} ไม่ถูกต้อง: ${err.message}`);
+      }
+      if (seenIds.has(clean.id)) {
+        let freshId = generateUUID();
+        while (seenIds.has(freshId)) {
+          freshId = generateUUID();
+        }
+        clean = { ...clean, id: freshId };
+      }
+      seenIds.add(clean.id);
+      result.push(clean);
+    }
+    return result;
+  }
+
+  function validateMembershipItemPayload(payload, existing = null, { isImport = false } = {}) {
+    if (!isPlainObject(payload)) {
+      throw new Error('ข้อมูลสมาชิกยิมไม่ถูกต้อง');
+    }
+
+    let id;
+    if (existing) {
+      id = existing.id;
+    } else if (isImport) {
+      if (payload.id === undefined || payload.id === null || payload.id === '') {
+        id = generateUUID();
+      } else if (typeof payload.id === 'string' && CLIENT_UUID_RE.test(payload.id.trim())) {
+        id = payload.id.trim();
+      } else {
+        throw new Error('รหัสสมาชิก (membership id) ไม่ถูกต้อง');
+      }
+    } else {
+      id = generateUUID();
+    }
+
+    if (typeof payload.name !== 'string' || !payload.name.trim()) {
+      throw new Error('กรุณาระบุชื่อสมาชิก / ฟิตเนส');
+    }
+    const name = payload.name.trim();
+    if (name.length > 120) {
+      throw new Error('ชื่อสมาชิกต้องมีความยาวไม่เกิน 120 ตัวอักษร');
+    }
+
+    const totalCost = parseStrictNumber(payload.total_cost);
+    if (!Number.isFinite(totalCost) || totalCost < 0) {
+      throw new Error('ค่าสมาชิกต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป');
+    }
+
+    const currencyRaw = payload.currency ?? 'THB';
+    if (typeof currencyRaw !== 'string' || !currencyRaw.trim() || currencyRaw.trim().length > 8) {
+      throw new Error('รหัสสกุลเงินไม่ถูกต้อง');
+    }
+    const currency = currencyRaw.trim();
+
+    if (!isValidISODate(payload.start_date)) {
+      throw new Error('วันเริ่มสัญญาไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)');
+    }
+    if (!isValidISODate(payload.end_date)) {
+      throw new Error('วันสิ้นสุดสัญญาไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)');
+    }
+    if (payload.end_date < payload.start_date) {
+      throw new Error('วันสิ้นสุดสัญญาต้องไม่ก่อนวันเริ่มสัญญา');
+    }
+
+    let targetCost = null;
+    const rawTarget = payload.target_cost_per_visit;
+    if (rawTarget !== null && rawTarget !== undefined && (isImport || rawTarget !== '')) {
+      const num = parseStrictNumber(rawTarget);
+      if (!Number.isFinite(num) || num <= 0) {
+        throw new Error('เป้าหมายต้นทุนต่อครั้งต้องเป็นตัวเลขที่มากกว่า 0');
+      }
+      targetCost = round2(num);
+    }
+
+    const locations = cleanLocations(payload.locations);
+
+    let defaultCategory = null;
+    const rawDefaultCat = payload.default_category;
+    if (rawDefaultCat !== null && rawDefaultCat !== undefined && rawDefaultCat !== '') {
+      if (typeof rawDefaultCat !== 'string' || !CATEGORY_SET.has(rawDefaultCat)) {
+        throw new Error('ประเภทกีฬาเริ่มต้นไม่ถูกต้อง');
+      }
+      defaultCategory = rawDefaultCat;
+    }
+
+    if (isImport && payload.is_active !== undefined && typeof payload.is_active !== 'boolean') {
+      throw new Error('ค่า is_active ของสมาชิกต้องเป็น true หรือ false');
+    }
+    const isActive =
+      payload.is_active !== undefined ? Boolean(payload.is_active) : true;
+
+    const nowIso = new Date().toISOString();
+    const createdAt = existing?.created_at || normalizeTimestamp(payload.created_at, nowIso);
+    const updatedAt = isImport ? normalizeTimestamp(payload.updated_at, createdAt) : nowIso;
+
+    return {
+      id,
+      name,
+      total_cost: round2(totalCost),
+      currency,
+      start_date: payload.start_date,
+      end_date: payload.end_date,
+      target_cost_per_visit: targetCost,
+      locations,
+      default_category: defaultCategory,
+      is_active: isActive,
+      created_at: createdAt,
+      updated_at: updatedAt,
+    };
+  }
+
+  function validateMembershipPayload(
+    payload,
+    existing = null,
+    { isImport = false, validMembershipIds = null } = {}
+  ) {
     if (!isPlainObject(payload)) {
       throw new Error('ข้อมูลการตั้งค่าสมาชิกยิมไม่ถูกต้อง');
     }
@@ -334,6 +583,56 @@ export const localEngine = (() => {
     }
 
     const plannedSessions = validatePlannedSessions(payload.planned_sessions);
+
+    const savedLocations =
+      payload.saved_locations !== undefined
+        ? cleanLocations(payload.saved_locations)
+        : cleanLocations(existing?.saved_locations || []);
+
+    const favorites =
+      payload.favorites !== undefined
+        ? validateFavorites(payload.favorites, { validMembershipIds, isImport })
+        : (existing?.favorites || []).map((f) => ({
+            ...f,
+            workout_tags: [...(f.workout_tags || [])],
+          }));
+
+    let reminderNightBeforeTime =
+      existing?.reminder_night_before_time && TIME_HHMM_RE.test(existing.reminder_night_before_time)
+        ? existing.reminder_night_before_time
+        : '20:00';
+    if (
+      payload.reminder_night_before_time !== undefined &&
+      payload.reminder_night_before_time !== null &&
+      payload.reminder_night_before_time !== ''
+    ) {
+      if (
+        typeof payload.reminder_night_before_time !== 'string' ||
+        !TIME_HHMM_RE.test(payload.reminder_night_before_time.trim())
+      ) {
+        throw new Error('เวลาเตือนคืนก่อนหน้าต้องอยู่ในรูปแบบ 24 ชม. (HH:MM)');
+      }
+      reminderNightBeforeTime = payload.reminder_night_before_time.trim();
+    }
+
+    let reminderSameDayLeadMinutes =
+      Number.isInteger(existing?.reminder_same_day_lead_minutes) &&
+      existing.reminder_same_day_lead_minutes >= 0 &&
+      existing.reminder_same_day_lead_minutes <= 720
+        ? existing.reminder_same_day_lead_minutes
+        : 60;
+    if (
+      payload.reminder_same_day_lead_minutes !== undefined &&
+      payload.reminder_same_day_lead_minutes !== null &&
+      payload.reminder_same_day_lead_minutes !== ''
+    ) {
+      const lead = parseStrictNumber(payload.reminder_same_day_lead_minutes);
+      if (!Number.isInteger(lead) || lead < 0 || lead > 720) {
+        throw new Error('เวลาเตือนล่วงหน้าในวันนั้นต้องเป็นจำนวนเต็มระหว่าง 0 ถึง 720 นาที');
+      }
+      reminderSameDayLeadMinutes = lead;
+    }
+
     const nowIso = new Date().toISOString();
 
     return {
@@ -348,6 +647,10 @@ export const localEngine = (() => {
       planned_sessions: plannedSessions,
       inactivity_alert_days: inactivityAlertDays,
       rest_mode_until: restModeUntil,
+      saved_locations: savedLocations,
+      favorites,
+      reminder_night_before_time: reminderNightBeforeTime,
+      reminder_same_day_lead_minutes: reminderSameDayLeadMinutes,
       created_at: existing?.created_at || normalizeTimestamp(payload.created_at, nowIso),
       updated_at: nowIso,
     };
@@ -380,6 +683,17 @@ export const localEngine = (() => {
       throw new Error('ประเภทสถานที่ต้องเป็น gym หรือ non_gym');
     }
 
+    let membershipId = null;
+    if (venueType === 'gym') {
+      const rawMsId = payload.membership_id;
+      if (rawMsId !== null && rawMsId !== undefined && rawMsId !== '') {
+        if (typeof rawMsId !== 'string' || !CLIENT_UUID_RE.test(rawMsId.trim())) {
+          throw new Error('รหัสสมาชิกยิม (membership_id) ไม่ถูกต้อง');
+        }
+        membershipId = rawMsId.trim();
+      }
+    }
+
     const category = payload.category ?? (isImport ? null : 'weight_training');
     if (typeof category !== 'string' || !CATEGORY_SET.has(category)) {
       throw new Error('ประเภทกีฬาไม่ถูกต้อง');
@@ -403,10 +717,19 @@ export const localEngine = (() => {
 
     const note = normalizeOptionalString(payload.note, 1000, 'บันทึกเพิ่มเติม');
     const nowIso = new Date().toISOString();
-    const id =
-      isImport && typeof payload.id === 'string' && CLIENT_UUID_RE.test(payload.id)
-        ? payload.id
-        : generateUUID();
+
+    let id;
+    if (isImport) {
+      if (payload.id === undefined || payload.id === null || payload.id === '') {
+        id = generateUUID();
+      } else if (typeof payload.id === 'string' && CLIENT_UUID_RE.test(payload.id)) {
+        id = payload.id;
+      } else {
+        throw new Error('รหัสรายการเช็กอิน (id) ไม่ถูกต้อง');
+      }
+    } else {
+      id = generateUUID();
+    }
 
     const createdAt = isImport ? normalizeTimestamp(payload.created_at, nowIso) : nowIso;
     const updatedAt = isImport ? normalizeTimestamp(payload.updated_at, createdAt) : nowIso;
@@ -416,6 +739,7 @@ export const localEngine = (() => {
       client_uuid: clientUuid,
       checkin_date: checkinDate,
       venue_type: venueType,
+      membership_id: membershipId,
       category,
       location_name: locationName,
       workout_tags: workoutTags,
@@ -426,6 +750,257 @@ export const localEngine = (() => {
     };
   }
 
+  function validateScheduledPlanRecord(payload, { existing = null, isImport = false } = {}) {
+    if (!isPlainObject(payload)) {
+      throw new Error('รูปแบบข้อมูลแผนออกกำลังกายไม่ถูกต้อง');
+    }
+
+    let id;
+    if (existing) {
+      id = existing.id;
+    } else if (isImport) {
+      if (payload.id === undefined || payload.id === null || payload.id === '') {
+        id = generateUUID();
+      } else if (typeof payload.id === 'string' && CLIENT_UUID_RE.test(payload.id.trim())) {
+        id = payload.id.trim();
+      } else {
+        throw new Error('รหัสแผนออกกำลังกาย (id) ไม่ถูกต้อง');
+      }
+    } else {
+      id = generateUUID();
+    }
+
+    const planDate = payload.plan_date;
+    if (!isValidISODate(planDate)) {
+      throw new Error('วันที่วางแผนไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)');
+    }
+
+    const rawTime =
+      payload.plan_time !== undefined && payload.plan_time !== null && payload.plan_time !== ''
+        ? payload.plan_time
+        : isImport
+          ? null
+          : '18:00';
+    if (typeof rawTime !== 'string' || !TIME_HHMM_RE.test(rawTime.trim())) {
+      throw new Error('เวลาวางแผนต้องอยู่ในรูปแบบ 24 ชม. (HH:MM)');
+    }
+    const planTime = rawTime.trim();
+
+    const venueType = payload.venue_type ?? (isImport ? null : 'gym');
+    if (typeof venueType !== 'string' || !VENUE_SET.has(venueType)) {
+      throw new Error('ประเภทสถานที่ในแผนต้องเป็น gym หรือ non_gym');
+    }
+
+    let membershipId = null;
+    if (venueType === 'gym') {
+      const rawMsId = payload.membership_id;
+      if (rawMsId !== null && rawMsId !== undefined && rawMsId !== '') {
+        if (typeof rawMsId !== 'string' || !CLIENT_UUID_RE.test(rawMsId.trim())) {
+          throw new Error('รหัสสมาชิกยิมในแผนไม่ถูกต้อง');
+        }
+        membershipId = rawMsId.trim();
+      }
+    }
+
+    const category = payload.category ?? (isImport ? null : 'weight_training');
+    if (typeof category !== 'string' || !CATEGORY_SET.has(category)) {
+      throw new Error('ประเภทกีฬาในแผนไม่ถูกต้อง');
+    }
+
+    const locationName = normalizeOptionalString(payload.location_name, 120, 'ชื่อสถานที่ในแผน');
+
+    let durationMinutes = null;
+    if (
+      payload.duration_minutes !== null &&
+      payload.duration_minutes !== undefined &&
+      (isImport || payload.duration_minutes !== '')
+    ) {
+      const dur = parseStrictNumber(payload.duration_minutes);
+      if (!Number.isInteger(dur) || dur < 1 || dur > 1440) {
+        throw new Error('ระยะเวลาในแผนต้องเป็นจำนวนเต็มระหว่าง 1 ถึง 1,440 นาที');
+      }
+      durationMinutes = dur;
+    }
+
+    const workoutTags = cleanTags(payload.workout_tags);
+    const note = normalizeOptionalString(payload.note, 1000, 'บันทึกเพิ่มเติมในแผน');
+
+    const reminderMode = payload.reminder_mode ?? (isImport ? 'both' : 'both');
+    if (typeof reminderMode !== 'string' || !REMINDER_MODE_SET.has(reminderMode)) {
+      throw new Error('รูปแบบการแจ้งเตือนไม่ถูกต้อง');
+    }
+
+    let status;
+    if (isImport) {
+      status = payload.status ?? 'planned';
+      if (typeof status !== 'string' || !PLAN_STATUS_SET.has(status)) {
+        throw new Error('สถานะแผนออกกำลังกายไม่ถูกต้อง');
+      }
+    } else if (existing) {
+      status = payload.status !== undefined ? payload.status : existing.status;
+      if (typeof status !== 'string' || !PLAN_STATUS_SET.has(status)) {
+        throw new Error('สถานะแผนออกกำลังกายไม่ถูกต้อง');
+      }
+    } else {
+      status = 'planned';
+    }
+
+    let completedCheckinId = null;
+    if (isImport) {
+      const rawCid = payload.completed_checkin_id;
+      if (rawCid !== null && rawCid !== undefined && rawCid !== '') {
+        if (typeof rawCid !== 'string' || !CLIENT_UUID_RE.test(rawCid.trim())) {
+          throw new Error('รหัสเช็กอินที่ผูกกับแผน (completed_checkin_id) ไม่ถูกต้อง');
+        }
+        if (status === 'completed') {
+          completedCheckinId = rawCid.trim();
+        }
+      }
+    } else if (existing) {
+      completedCheckinId = existing.completed_checkin_id ?? null;
+    }
+
+    const nowIso = new Date().toISOString();
+    const createdAt = existing?.created_at || normalizeTimestamp(payload.created_at, nowIso);
+    const updatedAt = isImport ? normalizeTimestamp(payload.updated_at, createdAt) : nowIso;
+
+    return {
+      id,
+      plan_date: planDate,
+      plan_time: planTime,
+      venue_type: venueType,
+      membership_id: membershipId,
+      category,
+      location_name: locationName,
+      duration_minutes: durationMinutes,
+      workout_tags: workoutTags,
+      note,
+      reminder_mode: reminderMode,
+      status,
+      completed_checkin_id: completedCheckinId,
+      created_at: createdAt,
+      updated_at: updatedAt,
+    };
+  }
+
+  function sortScheduledPlansAsc(list) {
+    return [...list].sort((a, b) => {
+      if (a.plan_date !== b.plan_date) {
+        return String(a.plan_date).localeCompare(String(b.plan_date));
+      }
+      if (a.plan_time !== b.plan_time) {
+        return String(a.plan_time || '').localeCompare(String(b.plan_time || ''));
+      }
+      return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    });
+  }
+
+  function hydrateScheduledPlan(plan, memberNameMap) {
+    const msId = plan.venue_type === 'gym' ? plan.membership_id ?? null : null;
+    return {
+      id: plan.id,
+      plan_date: plan.plan_date,
+      plan_time: plan.plan_time,
+      venue_type: plan.venue_type,
+      membership_id: msId,
+      membership_name: msId ? memberNameMap.get(msId) || null : null,
+      category: plan.category,
+      location_name: plan.location_name ?? null,
+      duration_minutes: plan.duration_minutes ?? null,
+      workout_tags: [...(plan.workout_tags || [])],
+      note: plan.note ?? null,
+      reminder_mode: plan.reminder_mode || 'both',
+      status: plan.status || 'planned',
+      completed_checkin_id: plan.completed_checkin_id ?? null,
+      created_at: plan.created_at,
+      updated_at: plan.updated_at,
+    };
+  }
+
+  function sortMembershipsList(list) {
+    return [...list].sort((a, b) => {
+      if (Boolean(a.is_active) !== Boolean(b.is_active)) {
+        return a.is_active ? -1 : 1;
+      }
+      const cmpCreated = String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      if (cmpCreated !== 0) return cmpCreated;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+  }
+
+  function cloneMembershipItem(item) {
+    return {
+      id: item.id,
+      name: item.name,
+      total_cost: round2(Number(item.total_cost || 0)),
+      currency: item.currency || 'THB',
+      start_date: item.start_date,
+      end_date: item.end_date,
+      target_cost_per_visit:
+        item.target_cost_per_visit !== null && item.target_cost_per_visit !== undefined
+          ? round2(Number(item.target_cost_per_visit))
+          : null,
+      locations: [...(item.locations || [])],
+      default_category: item.default_category || null,
+      is_active: Boolean(item.is_active),
+      created_at: item.created_at,
+      updated_at: item.updated_at,
+    };
+  }
+
+  function cloneFavoriteItem(fav) {
+    return {
+      id: fav.id,
+      label: fav.label,
+      venue_type: fav.venue_type,
+      membership_id: fav.venue_type === 'gym' ? fav.membership_id ?? null : null,
+      category: fav.category,
+      location_name: fav.location_name ?? null,
+      duration_minutes: fav.duration_minutes ?? null,
+      workout_tags: [...(fav.workout_tags || [])],
+      note: fav.note ?? null,
+    };
+  }
+
+  function syncPlanMirrorFromMemberships(plan, memberships) {
+    const sorted = sortMembershipsList(memberships);
+    const primary = sorted.find((m) => m.is_active) || null;
+    const nowIso = new Date().toISOString();
+    const nextPlan = {
+      ...plan,
+      saved_locations: [...(plan.saved_locations || [])],
+      favorites: (plan.favorites || []).map(cloneFavoriteItem),
+      planned_sessions: (plan.planned_sessions || []).map((s) => ({ ...s })),
+      reminder_night_before_time:
+        typeof plan.reminder_night_before_time === 'string' &&
+        TIME_HHMM_RE.test(plan.reminder_night_before_time)
+          ? plan.reminder_night_before_time
+          : '20:00',
+      reminder_same_day_lead_minutes:
+        Number.isInteger(plan.reminder_same_day_lead_minutes) &&
+        plan.reminder_same_day_lead_minutes >= 0 &&
+        plan.reminder_same_day_lead_minutes <= 720
+          ? plan.reminder_same_day_lead_minutes
+          : 60,
+      updated_at: nowIso,
+    };
+
+    if (primary) {
+      nextPlan.is_gym_member = true;
+      nextPlan.gym_name = primary.name;
+      nextPlan.total_cost = primary.total_cost;
+      nextPlan.currency = primary.currency;
+      nextPlan.start_date = primary.start_date;
+      nextPlan.end_date = primary.end_date;
+      nextPlan.target_cost_per_visit = primary.target_cost_per_visit;
+    } else {
+      nextPlan.is_gym_member = false;
+    }
+
+    storageSet(STORAGE_KEYS.MEMBERSHIP, nextPlan);
+    return nextPlan;
+  }
+
   function ensureInitialized() {
     let profile = storageGet(STORAGE_KEYS.PROFILE);
     if (!isPlainObject(profile) || typeof profile.display_name !== 'string') {
@@ -434,8 +1009,36 @@ export const localEngine = (() => {
     }
 
     let membership = storageGet(STORAGE_KEYS.MEMBERSHIP);
+    let membershipDirty = false;
     if (!isPlainObject(membership) || !isValidISODate(membership.start_date)) {
       membership = createDefaultMembership(profile.timezone);
+      membershipDirty = true;
+    } else {
+      if (!Array.isArray(membership.saved_locations)) {
+        membership = { ...membership, saved_locations: [] };
+        membershipDirty = true;
+      }
+      if (!Array.isArray(membership.favorites)) {
+        membership = { ...membership, favorites: [] };
+        membershipDirty = true;
+      }
+      if (
+        typeof membership.reminder_night_before_time !== 'string' ||
+        !TIME_HHMM_RE.test(membership.reminder_night_before_time)
+      ) {
+        membership = { ...membership, reminder_night_before_time: '20:00' };
+        membershipDirty = true;
+      }
+      if (
+        !Number.isInteger(membership.reminder_same_day_lead_minutes) ||
+        membership.reminder_same_day_lead_minutes < 0 ||
+        membership.reminder_same_day_lead_minutes > 720
+      ) {
+        membership = { ...membership, reminder_same_day_lead_minutes: 60 };
+        membershipDirty = true;
+      }
+    }
+    if (membershipDirty) {
       storageSet(STORAGE_KEYS.MEMBERSHIP, membership);
     }
 
@@ -445,7 +1048,63 @@ export const localEngine = (() => {
       storageSet(STORAGE_KEYS.CHECKINS, checkins);
     }
 
-    return { profile, membership, checkins };
+    let scheduledPlans = storageGet(STORAGE_KEYS.SCHEDULED_PLANS);
+    if (!Array.isArray(scheduledPlans)) {
+      scheduledPlans = [];
+      storageSet(STORAGE_KEYS.SCHEDULED_PLANS, scheduledPlans);
+    }
+
+    // Automatic zero-data-loss v1 -> v2 migration
+    let memberships = storageGet(STORAGE_KEYS.MEMBERSHIPS);
+    if (!Array.isArray(memberships)) {
+      memberships = [];
+      if (membership.is_gym_member === true) {
+        const nowIso = new Date().toISOString();
+        const initial = {
+          id: generateUUID(),
+          name: membership.gym_name || 'My Gym',
+          total_cost: round2(Number(membership.total_cost || 0)),
+          currency: membership.currency || 'THB',
+          start_date: membership.start_date,
+          end_date: membership.end_date,
+          target_cost_per_visit:
+            membership.target_cost_per_visit !== null &&
+            membership.target_cost_per_visit !== undefined
+              ? round2(Number(membership.target_cost_per_visit))
+              : null,
+          locations: [],
+          default_category: null,
+          is_active: true,
+          created_at: membership.created_at || nowIso,
+          updated_at: membership.updated_at || nowIso,
+        };
+        memberships.push(initial);
+
+        let checkinsMigrated = false;
+        const migratedCheckins = checkins.map((c) => {
+          if (c.venue_type === 'gym' && !c.membership_id) {
+            checkinsMigrated = true;
+            return { ...c, membership_id: initial.id };
+          }
+          if (c.venue_type === 'non_gym' && c.membership_id !== null) {
+            checkinsMigrated = true;
+            return { ...c, membership_id: null };
+          }
+          if (c.membership_id === undefined) {
+            checkinsMigrated = true;
+            return { ...c, membership_id: null };
+          }
+          return c;
+        });
+        if (checkinsMigrated) {
+          checkins = migratedCheckins;
+          storageSet(STORAGE_KEYS.CHECKINS, checkins);
+        }
+      }
+      storageSet(STORAGE_KEYS.MEMBERSHIPS, memberships);
+    }
+
+    return { profile, membership, memberships, checkins, scheduledPlans };
   }
 
   function sortCheckinsDesc(list) {
@@ -466,13 +1125,40 @@ export const localEngine = (() => {
     });
   }
 
+  function getPrimaryActiveMembership(memberships) {
+    return sortMembershipsList(memberships).find((m) => m.is_active) || null;
+  }
+
+  function hydrateCheckin(item, memberNameMap) {
+    const msId = item.venue_type === 'gym' ? item.membership_id ?? null : null;
+    return {
+      id: item.id,
+      client_uuid: item.client_uuid,
+      checkin_date: item.checkin_date,
+      venue_type: item.venue_type,
+      membership_id: msId,
+      membership_name: msId ? memberNameMap.get(msId) || null : null,
+      category: item.category,
+      location_name: item.location_name ?? null,
+      workout_tags: [...(item.workout_tags || [])],
+      duration_minutes: item.duration_minutes ?? null,
+      note: item.note ?? null,
+      created_at: item.created_at,
+      updated_at: item.updated_at,
+    };
+  }
+
   // ---------------------------------------------------------------------------
-  // Profile & Membership CRUD
+  // Profile & Global Plan CRUD
   // ---------------------------------------------------------------------------
 
   function getProfile() {
     const { profile } = ensureInitialized();
-    return { ...profile };
+    return {
+      display_name: profile.display_name,
+      timezone: profile.timezone,
+      created_at: profile.created_at,
+    };
   }
 
   function updateProfile(patch) {
@@ -501,35 +1187,342 @@ export const localEngine = (() => {
     }
 
     storageSet(STORAGE_KEYS.PROFILE, next);
-    return { ...next };
+    return getProfile();
   }
 
   function getMembership() {
-    const { membership } = ensureInitialized();
+    const { membership, memberships } = ensureInitialized();
     return {
-      ...membership,
+      is_gym_member: Boolean(membership.is_gym_member),
+      gym_name: membership.gym_name,
+      total_cost: round2(Number(membership.total_cost || 0)),
+      currency: membership.currency,
+      start_date: membership.start_date,
+      end_date: membership.end_date,
+      target_cost_per_visit:
+        membership.target_cost_per_visit !== null && membership.target_cost_per_visit !== undefined
+          ? round2(Number(membership.target_cost_per_visit))
+          : null,
+      weekly_goal_days: membership.weekly_goal_days,
       planned_sessions: (membership.planned_sessions || []).map((s) => ({ ...s })),
+      inactivity_alert_days: membership.inactivity_alert_days,
+      rest_mode_until: membership.rest_mode_until ?? null,
+      saved_locations: [...(membership.saved_locations || [])],
+      favorites: (membership.favorites || []).map(cloneFavoriteItem),
+      reminder_night_before_time: membership.reminder_night_before_time || '20:00',
+      reminder_same_day_lead_minutes:
+        Number.isInteger(membership.reminder_same_day_lead_minutes)
+          ? membership.reminder_same_day_lead_minutes
+          : 60,
+      memberships: sortMembershipsList(memberships).map(cloneMembershipItem),
+      created_at: membership.created_at,
+      updated_at: membership.updated_at,
     };
   }
 
-  function updateMembership(payload) {
-    const existing = getMembership();
-    const validated = validateMembershipPayload(payload, existing);
+  function updateMembership(patch) {
+    if (!isPlainObject(patch)) {
+      throw new Error('ข้อมูลการตั้งค่าสมาชิกยิมไม่ถูกต้อง');
+    }
+    const { membership: existing, memberships } = ensureInitialized();
+    const validMembershipIds = new Set(memberships.map((m) => m.id));
+    const merged = {
+      is_gym_member:
+        patch.is_gym_member !== undefined ? patch.is_gym_member : existing.is_gym_member,
+      gym_name: patch.gym_name !== undefined ? patch.gym_name : existing.gym_name,
+      total_cost: patch.total_cost !== undefined ? patch.total_cost : existing.total_cost,
+      currency: patch.currency !== undefined ? patch.currency : existing.currency,
+      start_date: patch.start_date !== undefined ? patch.start_date : existing.start_date,
+      end_date: patch.end_date !== undefined ? patch.end_date : existing.end_date,
+      target_cost_per_visit:
+        patch.target_cost_per_visit !== undefined
+          ? patch.target_cost_per_visit
+          : existing.target_cost_per_visit,
+      weekly_goal_days:
+        patch.weekly_goal_days !== undefined ? patch.weekly_goal_days : existing.weekly_goal_days,
+      planned_sessions:
+        patch.planned_sessions !== undefined ? patch.planned_sessions : existing.planned_sessions,
+      inactivity_alert_days:
+        patch.inactivity_alert_days !== undefined
+          ? patch.inactivity_alert_days
+          : existing.inactivity_alert_days,
+      rest_mode_until:
+        patch.rest_mode_until !== undefined ? patch.rest_mode_until : existing.rest_mode_until,
+      saved_locations:
+        patch.saved_locations !== undefined ? patch.saved_locations : existing.saved_locations,
+      favorites: patch.favorites !== undefined ? patch.favorites : existing.favorites,
+      reminder_night_before_time:
+        patch.reminder_night_before_time !== undefined
+          ? patch.reminder_night_before_time
+          : existing.reminder_night_before_time,
+      reminder_same_day_lead_minutes:
+        patch.reminder_same_day_lead_minutes !== undefined
+          ? patch.reminder_same_day_lead_minutes
+          : existing.reminder_same_day_lead_minutes,
+    };
+
+    const validated = validateMembershipPayload(merged, existing, { validMembershipIds });
     storageSet(STORAGE_KEYS.MEMBERSHIP, validated);
     return getMembership();
   }
 
   // ---------------------------------------------------------------------------
-  // Check-ins CRUD
+  // Multi-Membership CRUD
+  // ---------------------------------------------------------------------------
+
+  function listMemberships() {
+    const { memberships } = ensureInitialized();
+    return sortMembershipsList(memberships).map(cloneMembershipItem);
+  }
+
+  function createMembership(payload) {
+    const { membership: plan, memberships } = ensureInitialized();
+    if (memberships.length >= MAX_MEMBERSHIPS) {
+      throw new Error(`เพิ่มสมาชิกยิมได้สูงสุด ${MAX_MEMBERSHIPS} รายการ`);
+    }
+    const created = validateMembershipItemPayload(payload, null, { isImport: false });
+    const nextList = [...memberships, created];
+    storageSet(STORAGE_KEYS.MEMBERSHIPS, nextList);
+    syncPlanMirrorFromMemberships(plan, nextList);
+    return cloneMembershipItem(created);
+  }
+
+  function updateMembershipItem(id, patch) {
+    if (!isPlainObject(patch)) {
+      throw new Error('ข้อมูลที่ต้องการแก้ไขสมาชิกไม่ถูกต้อง');
+    }
+    const { membership: plan, memberships } = ensureInitialized();
+    const idx = memberships.findIndex((m) => m.id === id);
+    if (idx === -1) {
+      throw new Error('ไม่พบข้อมูลสมาชิกยิมที่ต้องการแก้ไข');
+    }
+
+    const existing = memberships[idx];
+    const nonNullable = [
+      'name',
+      'total_cost',
+      'currency',
+      'start_date',
+      'end_date',
+      'locations',
+      'is_active',
+    ];
+    for (const field of nonNullable) {
+      if (Object.hasOwn(patch, field) && patch[field] === null) {
+        throw new Error(`ฟิลด์ ${field} ต้องไม่เป็นค่าว่าง`);
+      }
+    }
+
+    const merged = {
+      name: Object.hasOwn(patch, 'name') ? patch.name : existing.name,
+      total_cost: Object.hasOwn(patch, 'total_cost') ? patch.total_cost : existing.total_cost,
+      currency: Object.hasOwn(patch, 'currency') ? patch.currency : existing.currency,
+      start_date: Object.hasOwn(patch, 'start_date') ? patch.start_date : existing.start_date,
+      end_date: Object.hasOwn(patch, 'end_date') ? patch.end_date : existing.end_date,
+      target_cost_per_visit: Object.hasOwn(patch, 'target_cost_per_visit')
+        ? patch.target_cost_per_visit
+        : existing.target_cost_per_visit,
+      locations: Object.hasOwn(patch, 'locations') ? patch.locations : existing.locations,
+      default_category: Object.hasOwn(patch, 'default_category')
+        ? patch.default_category
+        : existing.default_category,
+      is_active: Object.hasOwn(patch, 'is_active') ? patch.is_active : existing.is_active,
+    };
+
+    const updated = validateMembershipItemPayload(merged, existing, { isImport: false });
+    const nextList = [...memberships];
+    nextList[idx] = updated;
+    storageSet(STORAGE_KEYS.MEMBERSHIPS, nextList);
+    syncPlanMirrorFromMemberships(plan, nextList);
+    return cloneMembershipItem(updated);
+  }
+
+  function deleteMembershipItem(id) {
+    const { membership: plan, memberships, checkins, scheduledPlans } = ensureInitialized();
+    const idx = memberships.findIndex((m) => m.id === id);
+    if (idx === -1) {
+      throw new Error('ไม่พบข้อมูลสมาชิกยิมที่ต้องการลบ');
+    }
+
+    const nextMemberships = memberships.filter((m) => m.id !== id);
+    storageSet(STORAGE_KEYS.MEMBERSHIPS, nextMemberships);
+
+    // Null membership_id on related check-ins without deleting workout history
+    let checkinsChanged = false;
+    const nextCheckins = checkins.map((c) => {
+      if (c.membership_id === id) {
+        checkinsChanged = true;
+        return { ...c, membership_id: null };
+      }
+      return c;
+    });
+    if (checkinsChanged) {
+      storageSet(STORAGE_KEYS.CHECKINS, nextCheckins);
+    }
+
+    // Null membership_id on related scheduled plans without deleting user plans
+    let plansChanged = false;
+    const nextScheduledPlans = scheduledPlans.map((p) => {
+      if (p.membership_id === id) {
+        plansChanged = true;
+        return { ...p, membership_id: null };
+      }
+      return p;
+    });
+    if (plansChanged) {
+      storageSet(STORAGE_KEYS.SCHEDULED_PLANS, nextScheduledPlans);
+    }
+
+    // Null membership_id on related favorites
+    const nextFavorites = (plan.favorites || []).map((fav) =>
+      fav.membership_id === id ? { ...fav, membership_id: null } : fav
+    );
+    const updatedPlan = {
+      ...plan,
+      favorites: nextFavorites,
+    };
+    syncPlanMirrorFromMemberships(updatedPlan, nextMemberships);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Favorites & Saved Locations Convenience Helpers
+  // ---------------------------------------------------------------------------
+
+  function saveFavorite(favPayload) {
+    const { membership: plan, memberships } = ensureInitialized();
+    const existingFavs = plan.favorites || [];
+    if (existingFavs.length >= MAX_FAVORITES) {
+      throw new Error(`บันทึกทางลัดได้สูงสุด ${MAX_FAVORITES} รายการ`);
+    }
+    const validMembershipIds = new Set(memberships.map((m) => m.id));
+    const clean = validateFavoriteItem(favPayload, { validMembershipIds, isImport: false });
+    const existingIds = new Set(existingFavs.map((f) => f.id));
+    if (existingIds.has(clean.id)) {
+      clean.id = generateUUID();
+    }
+    const nextFavs = [...existingFavs, clean];
+    updateMembership({ favorites: nextFavs });
+    return cloneFavoriteItem(clean);
+  }
+
+  function updateFavorite(id, patch) {
+    if (!isPlainObject(patch)) {
+      throw new Error('ข้อมูลที่ต้องการแก้ไขทางลัดไม่ถูกต้อง');
+    }
+    const { membership: plan, memberships } = ensureInitialized();
+    const existingFavs = plan.favorites || [];
+    const idx = existingFavs.findIndex((f) => f.id === id);
+    if (idx === -1) {
+      throw new Error('ไม่พบทางลัดที่ต้องการแก้ไข');
+    }
+    const target = existingFavs[idx];
+    const validMembershipIds = new Set(memberships.map((m) => m.id));
+    const merged = {
+      id: target.id,
+      label: Object.hasOwn(patch, 'label') ? patch.label : target.label,
+      venue_type: Object.hasOwn(patch, 'venue_type') ? patch.venue_type : target.venue_type,
+      membership_id: Object.hasOwn(patch, 'membership_id')
+        ? patch.membership_id
+        : target.membership_id,
+      category: Object.hasOwn(patch, 'category') ? patch.category : target.category,
+      location_name: Object.hasOwn(patch, 'location_name')
+        ? patch.location_name
+        : target.location_name,
+      duration_minutes: Object.hasOwn(patch, 'duration_minutes')
+        ? patch.duration_minutes
+        : target.duration_minutes,
+      workout_tags: Object.hasOwn(patch, 'workout_tags') ? patch.workout_tags : target.workout_tags,
+      note: Object.hasOwn(patch, 'note') ? patch.note : target.note,
+    };
+    const updated = validateFavoriteItem(merged, { validMembershipIds, isImport: false });
+    const nextFavs = [...existingFavs];
+    nextFavs[idx] = updated;
+    updateMembership({ favorites: nextFavs });
+    return cloneFavoriteItem(updated);
+  }
+
+  function deleteFavorite(id) {
+    const { membership: plan } = ensureInitialized();
+    const existingFavs = plan.favorites || [];
+    const idx = existingFavs.findIndex((f) => f.id === id);
+    if (idx === -1) {
+      throw new Error('ไม่พบทางลัดที่ต้องการลบ');
+    }
+    const nextFavs = existingFavs.filter((f) => f.id !== id);
+    updateMembership({ favorites: nextFavs });
+    return true;
+  }
+
+  function addSavedLocation(locationName) {
+    if (typeof locationName !== 'string' || !locationName.trim()) {
+      throw new Error('กรุณาระบุชื่อสถานที่');
+    }
+    const trimmed = locationName.trim();
+    if (trimmed.length > 120) {
+      throw new Error('ชื่อสถานที่ต้องมีความยาวไม่เกิน 120 ตัวอักษร');
+    }
+    const { membership: plan } = ensureInitialized();
+    const current = [...(plan.saved_locations || [])];
+    const exists = current.some((l) => l.toLowerCase() === trimmed.toLowerCase());
+    if (!exists) {
+      if (current.length >= MAX_LOCATIONS) {
+        throw new Error(`บันทึกสถานที่ได้สูงสุด ${MAX_LOCATIONS} รายการ`);
+      }
+      current.push(trimmed);
+      updateMembership({ saved_locations: current });
+    }
+    return [...current];
+  }
+
+  function removeSavedLocation(locationName) {
+    const target = String(locationName || '').trim().toLowerCase();
+    const { membership: plan } = ensureInitialized();
+    const next = (plan.saved_locations || []).filter((l) => l.toLowerCase() !== target);
+    updateMembership({ saved_locations: next });
+    return [...next];
+  }
+
+  function addMemberLocation(membershipId, locationName) {
+    if (typeof locationName !== 'string' || !locationName.trim()) {
+      throw new Error('กรุณาระบุชื่อสาขาหรือสถานที่');
+    }
+    const trimmed = locationName.trim();
+    if (trimmed.length > 120) {
+      throw new Error('ชื่อสาขาต้องมีความยาวไม่เกิน 120 ตัวอักษร');
+    }
+    const { memberships } = ensureInitialized();
+    const target = memberships.find((m) => m.id === membershipId);
+    if (!target) {
+      throw new Error('ไม่พบข้อมูลสมาชิกยิมที่ระบุ');
+    }
+    const current = [...(target.locations || [])];
+    const exists = current.some((l) => l.toLowerCase() === trimmed.toLowerCase());
+    if (!exists) {
+      if (current.length >= MAX_LOCATIONS) {
+        throw new Error(`บันทึกสาขาได้สูงสุด ${MAX_LOCATIONS} แห่งต่อสมาชิก`);
+      }
+      current.push(trimmed);
+      return updateMembershipItem(membershipId, { locations: current });
+    }
+    return cloneMembershipItem(target);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Check-ins CRUD (v2 Multi-Membership Aware)
   // ---------------------------------------------------------------------------
 
   function listCheckins(filters = {}) {
-    const { checkins } = ensureInitialized();
+    const { checkins, memberships } = ensureInitialized();
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
     let result = checkins;
 
     if (filters && typeof filters === 'object') {
       if (filters.venue_type && VENUE_SET.has(filters.venue_type)) {
         result = result.filter((c) => c.venue_type === filters.venue_type);
+      }
+      if (filters.membership_id && typeof filters.membership_id === 'string') {
+        result = result.filter((c) => c.membership_id === filters.membership_id);
       }
       if (filters.category && CATEGORY_SET.has(filters.category)) {
         result = result.filter((c) => c.category === filters.category);
@@ -545,42 +1538,81 @@ export const localEngine = (() => {
       }
     }
 
-    return sortCheckinsDesc(result).map((c) => ({
-      ...c,
-      workout_tags: [...(c.workout_tags || [])],
-    }));
+    return sortCheckinsDesc(result).map((c) => hydrateCheckin(c, memberNameMap));
   }
 
   function createCheckin(payload) {
-    const { profile, checkins } = ensureInitialized();
+    const { profile, memberships, checkins } = ensureInitialized();
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
     const today = getTodayISO(profile.timezone);
     const record = validateCheckinRecord(payload, { defaultDate: today, isImport: false });
+
+    // Resolve membership_id per v2 contract
+    if (record.venue_type === 'non_gym') {
+      record.membership_id = null;
+    } else if (record.membership_id) {
+      if (!memberNameMap.has(record.membership_id)) {
+        throw new Error('ไม่พบข้อมูลสมาชิกยิมที่เลือก');
+      }
+    } else if (payload.membership_id === undefined) {
+      const primary = getPrimaryActiveMembership(memberships);
+      record.membership_id = primary ? primary.id : null;
+    } else {
+      record.membership_id = null;
+    }
 
     // Idempotent on client_uuid
     const existing = checkins.find((c) => c.client_uuid === record.client_uuid);
     if (existing) {
-      return { ...existing, workout_tags: [...(existing.workout_tags || [])] };
+      return hydrateCheckin(existing, memberNameMap);
     }
 
     const nextList = [...checkins, record];
     storageSet(STORAGE_KEYS.CHECKINS, nextList);
-    return { ...record, workout_tags: [...record.workout_tags] };
+    return hydrateCheckin(record, memberNameMap);
   }
 
   function updateCheckin(id, patch) {
     if (!isPlainObject(patch)) {
       throw new Error('ข้อมูลที่ต้องการแก้ไขไม่ถูกต้อง');
     }
-    const { checkins } = ensureInitialized();
+    const { memberships, checkins } = ensureInitialized();
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
     const idx = checkins.findIndex((c) => c.id === id);
     if (idx === -1) {
       throw new Error('ไม่พบรายการเช็กอินที่ต้องการแก้ไข');
     }
 
     const existing = checkins[idx];
+    const nextVenue = patch.venue_type !== undefined ? patch.venue_type : existing.venue_type;
+
+    let nextMembershipId;
+    if (nextVenue === 'non_gym') {
+      nextMembershipId = null;
+    } else if (Object.hasOwn(patch, 'membership_id')) {
+      const rawMsId = patch.membership_id;
+      if (rawMsId === null || rawMsId === '') {
+        nextMembershipId = null;
+      } else {
+        const trimmed = typeof rawMsId === 'string' ? rawMsId.trim() : '';
+        if (!trimmed || !memberNameMap.has(trimmed)) {
+          throw new Error('ไม่พบข้อมูลสมาชิกยิมที่เลือก');
+        }
+        nextMembershipId = trimmed;
+      }
+    } else if (existing.membership_id) {
+      nextMembershipId = existing.membership_id;
+    } else if (existing.venue_type !== 'gym') {
+      const primary = getPrimaryActiveMembership(memberships);
+      nextMembershipId = primary ? primary.id : null;
+    } else {
+      nextMembershipId = null;
+    }
+
     const merged = {
       checkin_date: patch.checkin_date !== undefined ? patch.checkin_date : existing.checkin_date,
-      venue_type: patch.venue_type !== undefined ? patch.venue_type : existing.venue_type,
+      venue_type: nextVenue,
+      membership_id: nextMembershipId,
       category: patch.category !== undefined ? patch.category : existing.category,
       location_name:
         patch.location_name !== undefined ? patch.location_name : existing.location_name,
@@ -603,7 +1635,7 @@ export const localEngine = (() => {
     const nextList = [...checkins];
     nextList[idx] = updated;
     storageSet(STORAGE_KEYS.CHECKINS, nextList);
-    return { ...updated, workout_tags: [...updated.workout_tags] };
+    return hydrateCheckin(updated, memberNameMap);
   }
 
   function deleteCheckin(id) {
@@ -618,7 +1650,214 @@ export const localEngine = (() => {
   }
 
   // ---------------------------------------------------------------------------
-  // Analytics Engine (Mirrors app/services/analytics.py 100%)
+  // Scheduled Future Workout Plans CRUD (v2.1)
+  // ---------------------------------------------------------------------------
+
+  function listScheduledPlans(filters = {}) {
+    const { scheduledPlans, memberships } = ensureInitialized();
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
+    let result = scheduledPlans;
+
+    if (filters && typeof filters === 'object') {
+      if (filters.status && PLAN_STATUS_SET.has(filters.status)) {
+        result = result.filter((p) => p.status === filters.status);
+      }
+      if (typeof filters.month === 'string' && /^\d{4}-\d{2}$/.test(filters.month)) {
+        result = result.filter((p) => String(p.plan_date).startsWith(filters.month));
+      }
+      if (isValidISODate(filters.from_date)) {
+        result = result.filter((p) => p.plan_date >= filters.from_date);
+      }
+      if (isValidISODate(filters.to_date)) {
+        result = result.filter((p) => p.plan_date <= filters.to_date);
+      }
+    }
+
+    return sortScheduledPlansAsc(result).map((p) => hydrateScheduledPlan(p, memberNameMap));
+  }
+
+  function createScheduledPlan(payload) {
+    if (!isPlainObject(payload)) {
+      throw new Error('ข้อมูลแผนออกกำลังกายไม่ถูกต้อง');
+    }
+    const { memberships, scheduledPlans } = ensureInitialized();
+    if (scheduledPlans.length >= MAX_SCHEDULED_PLANS_IMPORT) {
+      throw new Error(`บันทึกแผนออกกำลังกายได้สูงสุด ${MAX_SCHEDULED_PLANS_IMPORT} รายการ`);
+    }
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
+    const record = validateScheduledPlanRecord(payload, { existing: null, isImport: false });
+
+    if (record.venue_type === 'non_gym') {
+      record.membership_id = null;
+    } else if (record.membership_id) {
+      if (!memberNameMap.has(record.membership_id)) {
+        throw new Error('ไม่พบข้อมูลสมาชิกยิมที่เลือก');
+      }
+    } else if (payload.membership_id === undefined) {
+      const primary = getPrimaryActiveMembership(memberships);
+      record.membership_id = primary ? primary.id : null;
+    } else {
+      record.membership_id = null;
+    }
+
+    const nextList = [...scheduledPlans, record];
+    storageSet(STORAGE_KEYS.SCHEDULED_PLANS, nextList);
+    return hydrateScheduledPlan(record, memberNameMap);
+  }
+
+  function updateScheduledPlan(planId, patch) {
+    if (!isPlainObject(patch)) {
+      throw new Error('ข้อมูลที่ต้องการแก้ไขแผนไม่ถูกต้อง');
+    }
+    if (patch.status === 'completed') {
+      throw new Error('กรุณาใช้ปุ่มเช็กอินตามแผนเพื่อเปลี่ยนสถานะแผนเป็นเสร็จสิ้น');
+    }
+
+    const { memberships, scheduledPlans } = ensureInitialized();
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
+    const idx = scheduledPlans.findIndex((p) => p.id === planId);
+    if (idx === -1) {
+      throw new Error('ไม่พบแผนออกกำลังกายที่ต้องการแก้ไข');
+    }
+
+    const existing = scheduledPlans[idx];
+    const nextVenue = patch.venue_type !== undefined ? patch.venue_type : existing.venue_type;
+
+    let nextMembershipId;
+    if (nextVenue === 'non_gym') {
+      nextMembershipId = null;
+    } else if (Object.hasOwn(patch, 'membership_id')) {
+      const rawMsId = patch.membership_id;
+      if (rawMsId === null || rawMsId === '') {
+        nextMembershipId = null;
+      } else {
+        const trimmed = typeof rawMsId === 'string' ? rawMsId.trim() : '';
+        if (!trimmed || !memberNameMap.has(trimmed)) {
+          throw new Error('ไม่พบข้อมูลสมาชิกยิมที่เลือก');
+        }
+        nextMembershipId = trimmed;
+      }
+    } else if (existing.membership_id && memberNameMap.has(existing.membership_id)) {
+      nextMembershipId = existing.membership_id;
+    } else if (existing.venue_type !== 'gym') {
+      const primary = getPrimaryActiveMembership(memberships);
+      nextMembershipId = primary ? primary.id : null;
+    } else {
+      nextMembershipId = null;
+    }
+
+    const merged = {
+      plan_date: patch.plan_date !== undefined ? patch.plan_date : existing.plan_date,
+      plan_time: patch.plan_time !== undefined ? patch.plan_time : existing.plan_time,
+      venue_type: nextVenue,
+      membership_id: nextMembershipId,
+      category: patch.category !== undefined ? patch.category : existing.category,
+      location_name:
+        patch.location_name !== undefined ? patch.location_name : existing.location_name,
+      duration_minutes:
+        patch.duration_minutes !== undefined ? patch.duration_minutes : existing.duration_minutes,
+      workout_tags: patch.workout_tags !== undefined ? patch.workout_tags : existing.workout_tags,
+      note: patch.note !== undefined ? patch.note : existing.note,
+      reminder_mode:
+        patch.reminder_mode !== undefined ? patch.reminder_mode : existing.reminder_mode,
+      status: patch.status !== undefined ? patch.status : existing.status,
+    };
+
+    const updated = validateScheduledPlanRecord(merged, { existing, isImport: false });
+    const nextList = [...scheduledPlans];
+    nextList[idx] = updated;
+    storageSet(STORAGE_KEYS.SCHEDULED_PLANS, nextList);
+    return hydrateScheduledPlan(updated, memberNameMap);
+  }
+
+  function checkinScheduledPlan(planId, overrides = {}) {
+    if (overrides !== null && overrides !== undefined && !isPlainObject(overrides)) {
+      throw new Error('ข้อมูลปรับแก้ก่อนเช็กอินไม่ถูกต้อง');
+    }
+    const safeOverrides = overrides || {};
+    const { profile, memberships, scheduledPlans } = ensureInitialized();
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
+    const idx = scheduledPlans.findIndex((p) => p.id === planId);
+    if (idx === -1) {
+      throw new Error('ไม่พบแผนออกกำลังกายที่ต้องการเช็กอิน');
+    }
+
+    const plan = scheduledPlans[idx];
+    if (plan.status === 'completed') {
+      throw new Error('แผนนี้ถูกเช็กอินเรียบร้อยแล้ว ไม่สามารถเช็กอินซ้ำได้');
+    }
+
+    const today = getTodayISO(profile.timezone);
+    const defaultCheckinDate = plan.plan_date <= today ? plan.plan_date : today;
+    const checkinDate =
+      safeOverrides.checkin_date !== undefined &&
+      safeOverrides.checkin_date !== null &&
+      safeOverrides.checkin_date !== ''
+        ? safeOverrides.checkin_date
+        : defaultCheckinDate;
+
+    const venueType =
+      safeOverrides.venue_type !== undefined ? safeOverrides.venue_type : plan.venue_type;
+
+    let resolvedMembershipId = null;
+    if (venueType === 'gym') {
+      if (Object.hasOwn(safeOverrides, 'membership_id')) {
+        resolvedMembershipId = safeOverrides.membership_id || null;
+      } else if (plan.membership_id && memberNameMap.has(plan.membership_id)) {
+        resolvedMembershipId = plan.membership_id;
+      } else {
+        resolvedMembershipId = null;
+      }
+    }
+
+    const checkinPayload = {
+      client_uuid: safeOverrides.client_uuid || generateUUID(),
+      checkin_date: checkinDate,
+      venue_type: venueType,
+      membership_id: resolvedMembershipId,
+      category: safeOverrides.category !== undefined ? safeOverrides.category : plan.category,
+      location_name:
+        safeOverrides.location_name !== undefined ? safeOverrides.location_name : plan.location_name,
+      duration_minutes:
+        safeOverrides.duration_minutes !== undefined
+          ? safeOverrides.duration_minutes
+          : plan.duration_minutes,
+      workout_tags:
+        safeOverrides.workout_tags !== undefined ? safeOverrides.workout_tags : plan.workout_tags,
+      note: safeOverrides.note !== undefined ? safeOverrides.note : plan.note,
+    };
+
+    const checkin = createCheckin(checkinPayload);
+
+    const updatedPlan = {
+      ...plan,
+      status: 'completed',
+      completed_checkin_id: checkin.id,
+      updated_at: new Date().toISOString(),
+    };
+    const nextList = [...scheduledPlans];
+    nextList[idx] = updatedPlan;
+    storageSet(STORAGE_KEYS.SCHEDULED_PLANS, nextList);
+
+    return {
+      plan: hydrateScheduledPlan(updatedPlan, memberNameMap),
+      checkin,
+    };
+  }
+
+  function deleteScheduledPlan(planId) {
+    const { scheduledPlans } = ensureInitialized();
+    const idx = scheduledPlans.findIndex((p) => p.id === planId);
+    if (idx === -1) {
+      throw new Error('ไม่พบแผนออกกำลังกายที่ต้องการลบ');
+    }
+    const nextList = scheduledPlans.filter((p) => p.id !== planId);
+    storageSet(STORAGE_KEYS.SCHEDULED_PLANS, nextList);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Analytics Engine v2 (Mirrors app/services/analytics.py 100%)
   // ---------------------------------------------------------------------------
 
   function shiftMonth(year, month, offset) {
@@ -685,6 +1924,87 @@ export const localEngine = (() => {
     return streak;
   }
 
+  function computeRoiMetrics({
+    rawTotalCost,
+    startDate,
+    endDate,
+    targetCostPerVisit,
+    periodCheckins,
+    today,
+  }) {
+    const gymVisitsInPeriod = periodCheckins.length;
+    const totalCost = round2(Number(rawTotalCost || 0));
+
+    const currentCostPerVisit =
+      gymVisitsInPeriod > 0 ? round2(totalCost / gymVisitsInPeriod) : null;
+    const nextVisitCostPerVisit =
+      totalCost > 0 ? round2(totalCost / (gymVisitsInPeriod + 1)) : 0.0;
+    const savingsOnNextVisit =
+      currentCostPerVisit !== null ? round2(currentCostPerVisit - nextVisitCostPerVisit) : null;
+
+    let targetVisitsNeeded = null;
+    if (targetCostPerVisit !== null && targetCostPerVisit > 0 && totalCost > 0) {
+      targetVisitsNeeded = Math.ceil(totalCost / targetCostPerVisit);
+    }
+
+    const visitsRemainingToTarget =
+      targetVisitsNeeded !== null ? Math.max(0, targetVisitsNeeded - gymVisitsInPeriod) : null;
+
+    const daysTotal = Math.max(1, diffDaysISO(startDate, endDate) + 1);
+    let daysElapsed;
+    if (today < startDate) {
+      daysElapsed = 0;
+    } else if (today > endDate) {
+      daysElapsed = daysTotal;
+    } else {
+      daysElapsed = diffDaysISO(startDate, today) + 1;
+    }
+    const daysRemaining = Math.max(0, daysTotal - daysElapsed);
+
+    const timeProgressPct = round1((daysElapsed / daysTotal) * 100.0);
+    const visitProgressPct =
+      targetVisitsNeeded && targetVisitsNeeded > 0
+        ? round1((gymVisitsInPeriod / targetVisitsNeeded) * 100.0)
+        : null;
+
+    let projectedAnnualVisits = null;
+    let projectedCostPerVisit = null;
+    if (daysElapsed >= 1 && gymVisitsInPeriod >= 1) {
+      projectedAnnualVisits = round1((gymVisitsInPeriod / daysElapsed) * daysTotal);
+      if (projectedAnnualVisits > 0) {
+        projectedCostPerVisit = round2(totalCost / projectedAnnualVisits);
+      }
+    }
+
+    let requiredWeeklyGymPace = null;
+    if (visitsRemainingToTarget !== null) {
+      if (visitsRemainingToTarget === 0) {
+        requiredWeeklyGymPace = 0.0;
+      } else if (daysRemaining > 0) {
+        const remainingWeeks = Math.max(daysRemaining / 7.0, 1.0);
+        requiredWeeklyGymPace = round2(visitsRemainingToTarget / remainingWeeks);
+      }
+    }
+
+    return {
+      total_cost: totalCost,
+      gym_visits_in_period: gymVisitsInPeriod,
+      current_cost_per_visit: currentCostPerVisit,
+      next_visit_cost_per_visit: nextVisitCostPerVisit,
+      savings_on_next_visit: savingsOnNextVisit,
+      target_visits_needed: targetVisitsNeeded,
+      visits_remaining_to_target: visitsRemainingToTarget,
+      days_total: daysTotal,
+      days_elapsed: daysElapsed,
+      days_remaining: daysRemaining,
+      time_progress_pct: timeProgressPct,
+      visit_progress_pct: visitProgressPct,
+      projected_annual_visits: projectedAnnualVisits,
+      projected_cost_per_visit: projectedCostPerVisit,
+      required_weekly_gym_pace: requiredWeeklyGymPace,
+    };
+  }
+
   function formatTwoDecimalsEn(num) {
     return Number(num).toLocaleString('en-US', {
       minimumFractionDigits: 2,
@@ -692,7 +2012,15 @@ export const localEngine = (() => {
     });
   }
 
-  function buildSmartAlerts(plan, todayIso, todayCheckins, roi, overall) {
+  function buildSmartAlerts(
+    plan,
+    todayIso,
+    todayCheckins,
+    roi,
+    membershipsRoi,
+    primaryMembershipId,
+    overall
+  ) {
     const alerts = [];
     const todayWeekday = getMondayWeekdayISO(todayIso);
 
@@ -757,7 +2085,7 @@ export const localEngine = (() => {
       });
     }
 
-    // 4. ROI target reached celebration
+    // 4. ROI target reached celebration (primary + secondary active memberships)
     if (
       roi.is_gym_member &&
       roi.target_cost_per_visit !== null &&
@@ -771,6 +2099,23 @@ export const localEngine = (() => {
         title: 'คุ้มค่าตามเป้าหมายค่าสมาชิกยิมแล้ว!',
         message: `สมาชิก ${roi.gym_name} ของคุณเฉลี่ยเหลือ ${formatTwoDecimalsEn(roi.current_cost_per_visit)} ${roi.currency}/ครั้ง (เป้าหมาย ${formatTwoDecimalsEn(roi.target_cost_per_visit)} ${roi.currency}) จากการเข้ายิมทั้งหมด ${roi.gym_visits_in_period} ครั้ง`,
       });
+    }
+
+    for (const mRoi of membershipsRoi) {
+      if (mRoi.membership_id === primaryMembershipId || !mRoi.is_active) continue;
+      if (
+        mRoi.target_cost_per_visit !== null &&
+        mRoi.current_cost_per_visit !== null &&
+        mRoi.current_cost_per_visit <= mRoi.target_cost_per_visit
+      ) {
+        alerts.push({
+          id: `roi-target-reached-${mRoi.membership_id}`,
+          type: 'roi_milestone',
+          severity: 'success',
+          title: `คุ้มค่าตามเป้าหมาย ${mRoi.name} แล้ว!`,
+          message: `สมาชิก ${mRoi.name} ของคุณเฉลี่ยเหลือ ${formatTwoDecimalsEn(mRoi.current_cost_per_visit)} ${mRoi.currency}/ครั้ง (เป้าหมาย ${formatTwoDecimalsEn(mRoi.target_cost_per_visit)} ${mRoi.currency}) จากการใช้งานทั้งหมด ${mRoi.gym_visits_in_period} ครั้ง`,
+        });
+      }
     }
 
     // 5. Weekly goal met celebration
@@ -788,97 +2133,142 @@ export const localEngine = (() => {
   }
 
   function getAnalyticsSummary(asOfDateOverride = null) {
-    const { profile, membership: plan, checkins: rawCheckins } = ensureInitialized();
+    const {
+      profile,
+      membership: plan,
+      memberships: rawMemberships,
+      checkins: rawCheckins,
+    } = ensureInitialized();
     const today =
       asOfDateOverride && isValidISODate(asOfDateOverride)
         ? asOfDateOverride
         : getTodayISO(profile.timezone);
     const checkins = sortCheckinsAsc(rawCheckins);
+    const memberships = sortMembershipsList(rawMemberships);
+    const [todayY, todayM] = today.split('-').map(Number);
 
-    // --- Membership ROI (strictly counts ONLY venue_type === 'gym' within [start_date, end_date]) ---
-    const gymPeriodCheckins = checkins.filter(
-      (c) =>
-        c.venue_type === 'gym' &&
-        c.checkin_date >= plan.start_date &&
-        c.checkin_date <= plan.end_date
-    );
-    const gymVisitsInPeriod = gymPeriodCheckins.length;
-    const totalCost = round2(Number(plan.total_cost));
+    // --- Per-Membership ROI (strictly venue_type === 'gym' AND membership_id === m.id AND within [start, end]) ---
+    const membershipsRoi = [];
+    const periodCheckinsByMembership = new Map();
 
-    const currentCostPerVisit =
-      gymVisitsInPeriod > 0 ? round2(totalCost / gymVisitsInPeriod) : null;
-    const nextVisitCostPerVisit =
-      totalCost > 0 ? round2(totalCost / (gymVisitsInPeriod + 1)) : 0.0;
-    const savingsOnNextVisit =
-      currentCostPerVisit !== null ? round2(currentCostPerVisit - nextVisitCostPerVisit) : null;
+    for (const m of memberships) {
+      const mAllCheckins = checkins.filter(
+        (c) => c.venue_type === 'gym' && c.membership_id === m.id
+      );
+      const mPeriodCheckins = mAllCheckins.filter(
+        (c) => c.checkin_date >= m.start_date && c.checkin_date <= m.end_date
+      );
+      periodCheckinsByMembership.set(m.id, mPeriodCheckins);
 
-    let targetVisitsNeeded = null;
-    if (plan.target_cost_per_visit !== null && plan.target_cost_per_visit > 0 && totalCost > 0) {
-      targetVisitsNeeded = Math.ceil(totalCost / plan.target_cost_per_visit);
+      const metrics = computeRoiMetrics({
+        rawTotalCost: m.total_cost,
+        startDate: m.start_date,
+        endDate: m.end_date,
+        targetCostPerVisit: m.target_cost_per_visit,
+        periodCheckins: mPeriodCheckins,
+        today,
+      });
+
+      const mMonthGym = new Map();
+      for (const c of mAllCheckins) {
+        const ym = c.checkin_date.slice(0, 7);
+        mMonthGym.set(ym, (mMonthGym.get(ym) || 0) + 1);
+      }
+
+      const mMonthlyTrend = [];
+      for (let offset = -11; offset <= 0; offset += 1) {
+        const [y, mo] = shiftMonth(todayY, todayM, offset);
+        const ym = `${String(y).padStart(4, '0')}-${String(mo).padStart(2, '0')}`;
+        const mEnd = monthEndISO(y, mo);
+        const gCnt = mMonthGym.get(ym) || 0;
+        const cumGym = mPeriodCheckins.filter((c) => c.checkin_date <= mEnd).length;
+        const cumCpv = cumGym > 0 ? round2(metrics.total_cost / cumGym) : null;
+        mMonthlyTrend.push({
+          month: ym,
+          total_count: gCnt,
+          gym_count: gCnt,
+          non_gym_count: 0,
+          cumulative_gym_visits: cumGym,
+          cumulative_cost_per_visit: cumCpv,
+        });
+      }
+
+      membershipsRoi.push({
+        membership_id: m.id,
+        name: m.name,
+        is_active: Boolean(m.is_active),
+        locations: [...(m.locations || [])],
+        default_category: m.default_category || null,
+        currency: m.currency,
+        start_date: m.start_date,
+        end_date: m.end_date,
+        target_cost_per_visit: m.target_cost_per_visit ?? null,
+        monthly_trend: mMonthlyTrend,
+        ...metrics,
+      });
     }
 
-    const visitsRemainingToTarget =
-      targetVisitsNeeded !== null ? Math.max(0, targetVisitsNeeded - gymVisitsInPeriod) : null;
+    // --- Primary Membership ROI (top-level backward-compatible field pointing to primary active membership) ---
+    const primaryRoiOut = membershipsRoi.find((item) => item.is_active) || null;
+    let primaryMembershipId = null;
+    let gymPeriodCheckins;
+    let totalCost;
+    let membershipRoi;
 
-    const daysTotal = Math.max(1, diffDaysISO(plan.start_date, plan.end_date) + 1);
-    let daysElapsed;
-    if (today < plan.start_date) {
-      daysElapsed = 0;
-    } else if (today > plan.end_date) {
-      daysElapsed = daysTotal;
+    if (primaryRoiOut && plan.is_gym_member) {
+      primaryMembershipId = primaryRoiOut.membership_id;
+      gymPeriodCheckins = periodCheckinsByMembership.get(primaryRoiOut.membership_id) || [];
+      totalCost = primaryRoiOut.total_cost;
+      membershipRoi = {
+        is_gym_member: true,
+        gym_name: primaryRoiOut.name,
+        total_cost: primaryRoiOut.total_cost,
+        currency: primaryRoiOut.currency,
+        start_date: primaryRoiOut.start_date,
+        end_date: primaryRoiOut.end_date,
+        target_cost_per_visit: primaryRoiOut.target_cost_per_visit,
+        gym_visits_in_period: primaryRoiOut.gym_visits_in_period,
+        current_cost_per_visit: primaryRoiOut.current_cost_per_visit,
+        next_visit_cost_per_visit: primaryRoiOut.next_visit_cost_per_visit,
+        savings_on_next_visit: primaryRoiOut.savings_on_next_visit,
+        target_visits_needed: primaryRoiOut.target_visits_needed,
+        visits_remaining_to_target: primaryRoiOut.visits_remaining_to_target,
+        days_total: primaryRoiOut.days_total,
+        days_elapsed: primaryRoiOut.days_elapsed,
+        days_remaining: primaryRoiOut.days_remaining,
+        time_progress_pct: primaryRoiOut.time_progress_pct,
+        visit_progress_pct: primaryRoiOut.visit_progress_pct,
+        projected_annual_visits: primaryRoiOut.projected_annual_visits,
+        projected_cost_per_visit: primaryRoiOut.projected_cost_per_visit,
+        required_weekly_gym_pace: primaryRoiOut.required_weekly_gym_pace,
+      };
     } else {
-      daysElapsed = diffDaysISO(plan.start_date, today) + 1;
+      gymPeriodCheckins = checkins.filter(
+        (c) =>
+          c.venue_type === 'gym' &&
+          !c.membership_id &&
+          c.checkin_date >= plan.start_date &&
+          c.checkin_date <= plan.end_date
+      );
+      const fallbackMetrics = computeRoiMetrics({
+        rawTotalCost: plan.total_cost,
+        startDate: plan.start_date,
+        endDate: plan.end_date,
+        targetCostPerVisit: plan.target_cost_per_visit,
+        periodCheckins: gymPeriodCheckins,
+        today,
+      });
+      totalCost = fallbackMetrics.total_cost;
+      membershipRoi = {
+        is_gym_member: Boolean(plan.is_gym_member),
+        gym_name: plan.gym_name,
+        currency: plan.currency,
+        start_date: plan.start_date,
+        end_date: plan.end_date,
+        target_cost_per_visit: plan.target_cost_per_visit ?? null,
+        ...fallbackMetrics,
+      };
     }
-    const daysRemaining = Math.max(0, daysTotal - daysElapsed);
-
-    const timeProgressPct = round1((daysElapsed / daysTotal) * 100.0);
-    const visitProgressPct =
-      targetVisitsNeeded && targetVisitsNeeded > 0
-        ? round1((gymVisitsInPeriod / targetVisitsNeeded) * 100.0)
-        : null;
-
-    let projectedAnnualVisits = null;
-    let projectedCostPerVisit = null;
-    if (daysElapsed >= 1 && gymVisitsInPeriod >= 1) {
-      projectedAnnualVisits = round1((gymVisitsInPeriod / daysElapsed) * daysTotal);
-      if (projectedAnnualVisits > 0) {
-        projectedCostPerVisit = round2(totalCost / projectedAnnualVisits);
-      }
-    }
-
-    let requiredWeeklyGymPace = null;
-    if (visitsRemainingToTarget !== null) {
-      if (visitsRemainingToTarget === 0) {
-        requiredWeeklyGymPace = 0.0;
-      } else if (daysRemaining > 0) {
-        const remainingWeeks = Math.max(daysRemaining / 7.0, 1.0);
-        requiredWeeklyGymPace = round2(visitsRemainingToTarget / remainingWeeks);
-      }
-    }
-
-    const membershipRoi = {
-      is_gym_member: Boolean(plan.is_gym_member),
-      gym_name: plan.gym_name,
-      total_cost: totalCost,
-      currency: plan.currency,
-      start_date: plan.start_date,
-      end_date: plan.end_date,
-      target_cost_per_visit: plan.target_cost_per_visit,
-      gym_visits_in_period: gymVisitsInPeriod,
-      current_cost_per_visit: currentCostPerVisit,
-      next_visit_cost_per_visit: nextVisitCostPerVisit,
-      savings_on_next_visit: savingsOnNextVisit,
-      target_visits_needed: targetVisitsNeeded,
-      visits_remaining_to_target: visitsRemainingToTarget,
-      days_total: daysTotal,
-      days_elapsed: daysElapsed,
-      days_remaining: daysRemaining,
-      time_progress_pct: timeProgressPct,
-      visit_progress_pct: visitProgressPct,
-      projected_annual_visits: projectedAnnualVisits,
-      projected_cost_per_visit: projectedCostPerVisit,
-      required_weekly_gym_pace: requiredWeeklyGymPace,
-    };
 
     // --- Overall Stats ---
     const totalWorkouts = checkins.length;
@@ -978,7 +2368,6 @@ export const localEngine = (() => {
       }
     }
 
-    const [todayY, todayM] = today.split('-').map(Number);
     const monthlyTrend = [];
     for (let offset = -11; offset <= 0; offset += 1) {
       const [y, m] = shiftMonth(todayY, todayM, offset);
@@ -1027,12 +2416,21 @@ export const localEngine = (() => {
       };
     });
 
-    const smartAlerts = buildSmartAlerts(plan, today, todayCheckins, membershipRoi, overallStats);
+    const smartAlerts = buildSmartAlerts(
+      plan,
+      today,
+      todayCheckins,
+      membershipRoi,
+      membershipsRoi,
+      primaryMembershipId,
+      overallStats
+    );
 
     return {
       as_of_date: today,
       timezone: profile.timezone,
       membership_roi: membershipRoi,
+      memberships_roi: membershipsRoi,
       overall_stats: overallStats,
       category_breakdown: categoryBreakdown,
       monthly_trend: monthlyTrend,
@@ -1147,8 +2545,185 @@ export const localEngine = (() => {
     return { title, location, details: detailsParts.join('\n') };
   }
 
+  function buildScheduledPlanVevent(
+    scheduledPlan,
+    tzName,
+    nightBeforeTime = '20:00',
+    sameDayLeadMinutes = 60,
+    dtstamp = null
+  ) {
+    const now = new Date();
+    const stamp =
+      dtstamp ||
+      formatIcsLocalDateTime(
+        now.getUTCFullYear(),
+        now.getUTCMonth() + 1,
+        now.getUTCDate(),
+        now.getUTCHours(),
+        now.getUTCMinutes(),
+        now.getUTCSeconds()
+      ) + 'Z';
+
+    const [y, mo, d] = String(scheduledPlan.plan_date).split('-').map(Number);
+    const [hourStr, minStr] = String(scheduledPlan.plan_time || '18:00').split(':');
+    const hour = Number(hourStr) || 0;
+    const minute = Number(minStr) || 0;
+    const duration =
+      scheduledPlan.duration_minutes !== null && scheduledPlan.duration_minutes !== undefined
+        ? Number(scheduledPlan.duration_minutes)
+        : 60;
+
+    const startUtcMs = Date.UTC(y, mo - 1, d, hour, minute, 0);
+    const endUtc = new Date(startUtcMs + duration * 60 * 1000);
+
+    const startStr = formatIcsLocalDateTime(y, mo, d, hour, minute, 0);
+    const endStr = formatIcsLocalDateTime(
+      endUtc.getUTCFullYear(),
+      endUtc.getUTCMonth() + 1,
+      endUtc.getUTCDate(),
+      endUtc.getUTCHours(),
+      endUtc.getUTCMinutes(),
+      0
+    );
+
+    const venueLabel = THAI_VENUE_LABELS[scheduledPlan.venue_type] || scheduledPlan.venue_type;
+    const catLabel = THAI_CATEGORY_LABELS[scheduledPlan.category] || scheduledPlan.category;
+    let summary = `[${venueLabel}] ${catLabel}`;
+    if (scheduledPlan.location_name) {
+      summary = `${summary} - ${scheduledPlan.location_name}`;
+    }
+
+    const location =
+      scheduledPlan.location_name ||
+      (scheduledPlan.venue_type === 'gym' ? scheduledPlan.membership_name || null : null);
+
+    const detailsParts = [`สถานที่: ${venueLabel}`, `ประเภท: ${catLabel}`];
+    if (scheduledPlan.membership_name) {
+      detailsParts.push(`สมาชิก: ${scheduledPlan.membership_name}`);
+    }
+    if (Array.isArray(scheduledPlan.workout_tags) && scheduledPlan.workout_tags.length > 0) {
+      detailsParts.push(`แท็ก: ${scheduledPlan.workout_tags.join(', ')}`);
+    }
+    if (scheduledPlan.note) {
+      detailsParts.push(`โน้ต: ${scheduledPlan.note}`);
+    }
+    const details = detailsParts.join('\n');
+
+    const uid = `standalone-scheduled-${scheduledPlan.id}@mygymdiary.local`;
+    const lines = [
+      'BEGIN:VEVENT',
+      `UID:${escapeIcsText(uid)}`,
+      `DTSTAMP:${stamp}`,
+      `DTSTART;TZID=${escapeIcsText(tzName)}:${startStr}`,
+      `DTEND;TZID=${escapeIcsText(tzName)}:${endStr}`,
+      `SUMMARY:${escapeIcsText(summary)}`,
+      `DESCRIPTION:${escapeIcsText(details)}`,
+    ];
+    if (location) {
+      lines.push(`LOCATION:${escapeIcsText(String(location))}`);
+    }
+
+    const reminderMode = scheduledPlan.reminder_mode || 'both';
+    if (reminderMode === 'same_day' || reminderMode === 'both') {
+      const leadMins = Math.max(0, Math.floor(Number(sameDayLeadMinutes ?? 60)));
+      const alarmDesc =
+        leadMins > 0
+          ? `เตือนก่อนออกกำลังกาย ${leadMins} นาที: ${summary}`
+          : `ได้เวลาออกกำลังกายแล้ว: ${summary}`;
+      lines.push(
+        'BEGIN:VALARM',
+        `TRIGGER:-PT${leadMins}M`,
+        'ACTION:DISPLAY',
+        `DESCRIPTION:${escapeIcsText(alarmDesc)}`,
+        'END:VALARM'
+      );
+    }
+
+    if (reminderMode === 'night_before' || reminderMode === 'both') {
+      const nbTime =
+        typeof nightBeforeTime === 'string' && TIME_HHMM_RE.test(nightBeforeTime)
+          ? nightBeforeTime
+          : '20:00';
+      const [nbHourStr, nbMinStr] = nbTime.split(':');
+      const nbDateIso = addDaysISO(scheduledPlan.plan_date, -1);
+      const [nbY, nbMo, nbD] = nbDateIso.split('-').map(Number);
+      const nbUtcMs = Date.UTC(nbY, nbMo - 1, nbD, Number(nbHourStr) || 0, Number(nbMinStr) || 0, 0);
+      const diffMinutes = Math.max(0, Math.floor((startUtcMs - nbUtcMs) / 60000));
+      const nbDesc = `เตือนล่วงหน้า (พรุ่งนี้ ${scheduledPlan.plan_time} น.): ${summary}`;
+      lines.push(
+        'BEGIN:VALARM',
+        `TRIGGER:-PT${diffMinutes}M`,
+        'ACTION:DISPLAY',
+        `DESCRIPTION:${escapeIcsText(nbDesc)}`,
+        'END:VALARM'
+      );
+    }
+
+    lines.push('END:VEVENT');
+    return lines.map((line) => foldIcsLine(line, 75)).join('\r\n');
+  }
+
+  function buildScheduledPlanIcs(planId) {
+    const { profile, membership: plan, memberships, scheduledPlans } = ensureInitialized();
+    const target = scheduledPlans.find((p) => p.id === planId);
+    if (!target) {
+      throw new Error('ไม่พบแผนออกกำลังกายที่ต้องการส่งออกปฏิทิน');
+    }
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
+    const hydrated = hydrateScheduledPlan(target, memberNameMap);
+
+    const tzName = profile.timezone || 'Asia/Bangkok';
+    const now = new Date();
+    const dtstamp =
+      formatIcsLocalDateTime(
+        now.getUTCFullYear(),
+        now.getUTCMonth() + 1,
+        now.getUTCDate(),
+        now.getUTCHours(),
+        now.getUTCMinutes(),
+        now.getUTCSeconds()
+      ) + 'Z';
+
+    const headerLines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//MyGym Diary//Workout Planner 2.1//EN',
+      'CALSCALE:GREGORIAN',
+      'METHOD:PUBLISH',
+      `X-WR-CALNAME:${escapeIcsText(`MyGym Diary - ${plan.gym_name}`)}`,
+      `X-WR-TIMEZONE:${escapeIcsText(tzName)}`,
+    ];
+
+    const blocks = headerLines.map((line) => foldIcsLine(line, 75));
+    blocks.push(
+      buildScheduledPlanVevent(
+        hydrated,
+        tzName,
+        plan.reminder_night_before_time || '20:00',
+        Number.isInteger(plan.reminder_same_day_lead_minutes)
+          ? plan.reminder_same_day_lead_minutes
+          : 60,
+        dtstamp
+      )
+    );
+    blocks.push('END:VCALENDAR');
+    return blocks.join('\r\n') + '\r\n';
+  }
+
+  function downloadScheduledPlanIcs(planId) {
+    const { scheduledPlans } = ensureInitialized();
+    const target = scheduledPlans.find((p) => p.id === planId);
+    if (!target) {
+      throw new Error('ไม่พบแผนออกกำลังกายที่ต้องการส่งออกปฏิทิน');
+    }
+    const icsText = buildScheduledPlanIcs(planId);
+    const blob = new Blob([icsText], { type: 'text/calendar;charset=utf-8' });
+    downloadBlob(blob, `mygym-plan-${target.plan_date}.ics`);
+  }
+
   function buildPlanIcs(asOfDateOverride = null) {
-    const { profile, membership: plan } = ensureInitialized();
+    const { profile, membership: plan, memberships, scheduledPlans } = ensureInitialized();
+    const memberNameMap = new Map(memberships.map((m) => [m.id, m.name]));
     const tzName = profile.timezone || 'Asia/Bangkok';
     const today =
       asOfDateOverride && isValidISODate(asOfDateOverride)
@@ -1169,7 +2744,7 @@ export const localEngine = (() => {
     const lines = [
       'BEGIN:VCALENDAR',
       'VERSION:2.0',
-      'PRODID:-//MyGym Diary//Workout Planner 1.0//EN',
+      'PRODID:-//MyGym Diary//Workout Planner 2.1//EN',
       'CALSCALE:GREGORIAN',
       'METHOD:PUBLISH',
       `X-WR-CALNAME:${escapeIcsText(`MyGym Diary - ${plan.gym_name}`)}`,
@@ -1209,8 +2784,26 @@ export const localEngine = (() => {
       );
     }
 
-    lines.push('END:VCALENDAR');
-    return lines.map((line) => foldIcsLine(line, 75)).join('\r\n') + '\r\n';
+    const blocks = lines.map((line) => foldIcsLine(line, 75));
+
+    const cutoffDate = addDaysISO(today, -2);
+    const upcomingScheduled = sortScheduledPlansAsc(
+      scheduledPlans.filter((p) => p.status === 'planned' && p.plan_date >= cutoffDate)
+    ).map((p) => hydrateScheduledPlan(p, memberNameMap));
+
+    const nightBeforeTime = plan.reminder_night_before_time || '20:00';
+    const sameDayLeadMinutes = Number.isInteger(plan.reminder_same_day_lead_minutes)
+      ? plan.reminder_same_day_lead_minutes
+      : 60;
+
+    for (const sp of upcomingScheduled) {
+      blocks.push(
+        buildScheduledPlanVevent(sp, tzName, nightBeforeTime, sameDayLeadMinutes, dtstamp)
+      );
+    }
+
+    blocks.push('END:VCALENDAR');
+    return blocks.join('\r\n') + '\r\n';
   }
 
   function downloadPlanIcs() {
@@ -1266,19 +2859,58 @@ export const localEngine = (() => {
   }
 
   // ---------------------------------------------------------------------------
-  // Backup JSON Export / Strict Import & CSV Export
+  // Backup JSON v2 Export / Backward-Compatible v1 & v2 Import + CSV Export
   // ---------------------------------------------------------------------------
 
   function exportBackupJson() {
     const profile = getProfile();
-    const membership = getMembership();
+    const membershipFull = getMembership();
+    const memberships = listMemberships();
     const checkins = listCheckins();
+    const scheduledPlans = listScheduledPlans();
+
+    const cleanMembershipPlan = {
+      is_gym_member: membershipFull.is_gym_member,
+      gym_name: membershipFull.gym_name,
+      total_cost: membershipFull.total_cost,
+      currency: membershipFull.currency,
+      start_date: membershipFull.start_date,
+      end_date: membershipFull.end_date,
+      target_cost_per_visit: membershipFull.target_cost_per_visit,
+      weekly_goal_days: membershipFull.weekly_goal_days,
+      planned_sessions: membershipFull.planned_sessions.map((s) => ({
+        id: s.id,
+        weekday: s.weekday,
+        venue_type: s.venue_type,
+        category: s.category,
+        time: s.time,
+        location: s.location,
+        note: s.note,
+      })),
+      inactivity_alert_days: membershipFull.inactivity_alert_days,
+      rest_mode_until: membershipFull.rest_mode_until,
+      saved_locations: [...membershipFull.saved_locations],
+      favorites: membershipFull.favorites.map(cloneFavoriteItem),
+      reminder_night_before_time: membershipFull.reminder_night_before_time || '20:00',
+      reminder_same_day_lead_minutes: Number.isInteger(
+        membershipFull.reminder_same_day_lead_minutes
+      )
+        ? membershipFull.reminder_same_day_lead_minutes
+        : 60,
+      created_at: membershipFull.created_at,
+      updated_at: membershipFull.updated_at,
+    };
+
     return {
-      schema_version: 1,
+      schema_version: 2,
       exported_at: new Date().toISOString(),
       profile,
-      membership,
+      membership: cleanMembershipPlan,
+      memberships,
+      saved_locations: [...membershipFull.saved_locations],
+      favorites: membershipFull.favorites.map(cloneFavoriteItem),
       checkins,
+      scheduled_plans: scheduledPlans,
     };
   }
 
@@ -1313,7 +2945,8 @@ export const localEngine = (() => {
       throw new Error('โครงสร้างไฟล์สำรองไม่ถูกต้อง (ต้องเป็น JSON Object)');
     }
 
-    if (parsed.schema_version !== undefined && parsed.schema_version !== 1) {
+    const schemaVersion = parsed.schema_version === undefined ? 1 : parsed.schema_version;
+    if (schemaVersion !== 1 && schemaVersion !== 2) {
       throw new Error(`ไม่รองรับไฟล์สำรองเวอร์ชัน ${String(parsed.schema_version)}`);
     }
 
@@ -1324,32 +2957,7 @@ export const localEngine = (() => {
       throw new Error(`ไฟล์สำรองมีรายการเช็กอินเกินขีดจำกัด (${MAX_CHECKINS_IMPORT} รายการ)`);
     }
 
-    // Strictly validate & sanitize every incoming check-in BEFORE mutating localStorage
-    const sanitizedIncoming = [];
-    const seenIncomingUuids = new Set();
-    const seenIncomingIds = new Set();
-    for (let i = 0; i < parsed.checkins.length; i += 1) {
-      let cleanItem;
-      try {
-        cleanItem = validateCheckinRecord(parsed.checkins[i], { isImport: true });
-      } catch (err) {
-        throw new Error(`รายการเช็กอินลำดับที่ ${i + 1} ไม่ถูกต้อง: ${err.message}`);
-      }
-      if (!seenIncomingUuids.has(cleanItem.client_uuid)) {
-        seenIncomingUuids.add(cleanItem.client_uuid);
-        if (seenIncomingIds.has(cleanItem.id)) {
-          let freshId = generateUUID();
-          while (seenIncomingIds.has(freshId)) {
-            freshId = generateUUID();
-          }
-          cleanItem = { ...cleanItem, id: freshId };
-        }
-        seenIncomingIds.add(cleanItem.id);
-        sanitizedIncoming.push(cleanItem);
-      }
-    }
-
-    // Strictly validate incoming profile (supports standalone `profile` or cloud `user`)
+    // 1. Validate incoming profile (supports standalone `profile` or cloud `user`)
     const rawProfile = parsed.profile !== undefined ? parsed.profile : parsed.user;
     let sanitizedProfile = null;
     if (rawProfile !== undefined && rawProfile !== null) {
@@ -1374,10 +2982,55 @@ export const localEngine = (() => {
       };
     }
 
-    // Strictly validate incoming membership (if provided)
+    // 2. Validate incoming memberships (v2 array, OR auto-migrate from v1 membership)
+    const rawMembershipsSource =
+      parsed.memberships !== undefined
+        ? parsed.memberships
+        : parsed.membership && Array.isArray(parsed.membership.memberships)
+          ? parsed.membership.memberships
+          : undefined;
+
+    let sanitizedMemberships = [];
+    const incomingMembershipIdMap = new Map();
+    const hasExplicitMemberships = rawMembershipsSource !== undefined;
+
+    if (hasExplicitMemberships) {
+      if (!Array.isArray(rawMembershipsSource)) {
+        throw new Error('รายการ memberships ในไฟล์สำรองต้องเป็น Array');
+      }
+      if (rawMembershipsSource.length > MAX_MEMBERSHIPS) {
+        throw new Error(`ไฟล์สำรองมีสมาชิกยิมเกินขีดจำกัด (${MAX_MEMBERSHIPS} รายการ)`);
+      }
+      const seenMsIds = new Set();
+      for (let i = 0; i < rawMembershipsSource.length; i += 1) {
+        let cleanMs;
+        try {
+          cleanMs = validateMembershipItemPayload(rawMembershipsSource[i], null, {
+            isImport: true,
+          });
+        } catch (err) {
+          throw new Error(`สมาชิกยิมลำดับที่ ${i + 1} ไม่ถูกต้อง: ${err.message}`);
+        }
+        const origId = cleanMs.id;
+        if (seenMsIds.has(cleanMs.id)) {
+          let freshId = generateUUID();
+          while (seenMsIds.has(freshId)) {
+            freshId = generateUUID();
+          }
+          cleanMs = { ...cleanMs, id: freshId };
+        }
+        seenMsIds.add(cleanMs.id);
+        incomingMembershipIdMap.set(origId, cleanMs.id);
+        sanitizedMemberships.push(cleanMs);
+      }
+    }
+
+    // 3. Validate incoming membership plan (if provided)
     let sanitizedMembership = null;
     if (parsed.membership !== undefined && parsed.membership !== null) {
-      const validatedMs = validateMembershipPayload(parsed.membership, null, { isImport: true });
+      const validatedMs = validateMembershipPayload(parsed.membership, null, {
+        isImport: true,
+      });
       if (typeof parsed.membership.updated_at === 'string') {
         validatedMs.updated_at = normalizeTimestamp(
           parsed.membership.updated_at,
@@ -1387,70 +3040,359 @@ export const localEngine = (() => {
       sanitizedMembership = validatedMs;
     }
 
-    // Commit atomically after all validations pass
+    // Auto-migrate v1 backup (no explicit memberships array) cleanly
+    let synthesizedV1MembershipId = null;
+    if (!hasExplicitMemberships && sanitizedMembership && sanitizedMembership.is_gym_member) {
+      const synthesized = {
+        id: generateUUID(),
+        name: sanitizedMembership.gym_name,
+        total_cost: sanitizedMembership.total_cost,
+        currency: sanitizedMembership.currency,
+        start_date: sanitizedMembership.start_date,
+        end_date: sanitizedMembership.end_date,
+        target_cost_per_visit: sanitizedMembership.target_cost_per_visit,
+        locations: [],
+        default_category: null,
+        is_active: true,
+        created_at: sanitizedMembership.created_at,
+        updated_at: sanitizedMembership.updated_at,
+      };
+      sanitizedMemberships = [synthesized];
+      synthesizedV1MembershipId = synthesized.id;
+    }
+
+    // 4. Validate saved_locations & favorites (top-level v2 overrides nested plan fields if provided)
+    const rawSavedLocations =
+      parsed.saved_locations !== undefined
+        ? parsed.saved_locations
+        : sanitizedMembership?.saved_locations ?? [];
+    const sanitizedSavedLocations = cleanLocations(rawSavedLocations);
+
+    const rawFavorites =
+      parsed.favorites !== undefined ? parsed.favorites : sanitizedMembership?.favorites ?? [];
+    const sanitizedFavoritesRaw = validateFavorites(rawFavorites, { isImport: true });
+
+    // 5. Strictly validate & sanitize every incoming check-in BEFORE mutating localStorage
+    const sanitizedIncomingCheckins = [];
+    const seenIncomingUuids = new Set();
+    const seenIncomingIds = new Set();
+    for (let i = 0; i < parsed.checkins.length; i += 1) {
+      let cleanItem;
+      try {
+        cleanItem = validateCheckinRecord(parsed.checkins[i], { isImport: true });
+      } catch (err) {
+        throw new Error(`รายการเช็กอินลำดับที่ ${i + 1} ไม่ถูกต้อง: ${err.message}`);
+      }
+      if (!seenIncomingUuids.has(cleanItem.client_uuid)) {
+        seenIncomingUuids.add(cleanItem.client_uuid);
+        if (seenIncomingIds.has(cleanItem.id)) {
+          let freshId = generateUUID();
+          while (seenIncomingIds.has(freshId)) {
+            freshId = generateUUID();
+          }
+          cleanItem = { ...cleanItem, id: freshId };
+        }
+        seenIncomingIds.add(cleanItem.id);
+
+        // Remap or auto-attach membership_id for v1 backup migration
+        if (cleanItem.venue_type === 'gym') {
+          if (cleanItem.membership_id && incomingMembershipIdMap.has(cleanItem.membership_id)) {
+            cleanItem = {
+              ...cleanItem,
+              membership_id: incomingMembershipIdMap.get(cleanItem.membership_id),
+            };
+          } else if (!cleanItem.membership_id && synthesizedV1MembershipId) {
+            cleanItem = { ...cleanItem, membership_id: synthesizedV1MembershipId };
+          }
+        } else {
+          cleanItem = { ...cleanItem, membership_id: null };
+        }
+
+        sanitizedIncomingCheckins.push(cleanItem);
+      }
+    }
+
+    // 5b. Strictly validate & sanitize every incoming scheduled_plan BEFORE mutating localStorage
+    const sanitizedIncomingPlans = [];
+    if (parsed.scheduled_plans !== undefined) {
+      if (!Array.isArray(parsed.scheduled_plans)) {
+        throw new Error('รายการ scheduled_plans ในไฟล์สำรองต้องเป็น Array');
+      }
+      if (parsed.scheduled_plans.length > MAX_SCHEDULED_PLANS_IMPORT) {
+        throw new Error(
+          `ไฟล์สำรองมีแผนออกกำลังกายเกินขีดจำกัด (${MAX_SCHEDULED_PLANS_IMPORT} รายการ)`
+        );
+      }
+      const seenIncomingPlanIds = new Set();
+      for (let i = 0; i < parsed.scheduled_plans.length; i += 1) {
+        let cleanPlan;
+        try {
+          cleanPlan = validateScheduledPlanRecord(parsed.scheduled_plans[i], {
+            existing: null,
+            isImport: true,
+          });
+        } catch (err) {
+          throw new Error(`แผนออกกำลังกายลำดับที่ ${i + 1} ไม่ถูกต้อง: ${err.message}`);
+        }
+        if (seenIncomingPlanIds.has(cleanPlan.id)) {
+          let freshId = generateUUID();
+          while (seenIncomingPlanIds.has(freshId)) {
+            freshId = generateUUID();
+          }
+          cleanPlan = { ...cleanPlan, id: freshId };
+        }
+        seenIncomingPlanIds.add(cleanPlan.id);
+
+        if (cleanPlan.venue_type === 'gym') {
+          if (cleanPlan.membership_id && incomingMembershipIdMap.has(cleanPlan.membership_id)) {
+            cleanPlan = {
+              ...cleanPlan,
+              membership_id: incomingMembershipIdMap.get(cleanPlan.membership_id),
+            };
+          } else if (!cleanPlan.membership_id && synthesizedV1MembershipId) {
+            cleanPlan = { ...cleanPlan, membership_id: synthesizedV1MembershipId };
+          }
+        } else {
+          cleanPlan = { ...cleanPlan, membership_id: null };
+        }
+
+        sanitizedIncomingPlans.push(cleanPlan);
+      }
+    }
+
+    // 6. Commit atomically with rollback snapshot after ALL validations pass
     const currentState = ensureInitialized();
+    const rollbackSnapshot = {
+      profile: currentState.profile,
+      membership: currentState.membership,
+      memberships: currentState.memberships,
+      checkins: currentState.checkins,
+      scheduledPlans: currentState.scheduledPlans,
+    };
+
     let addedCount = 0;
     let skippedCount = 0;
     let membershipUpdated = false;
+    let membershipsImported = 0;
+    let favoritesImported = 0;
+    let scheduledPlansImported = 0;
 
-    if (mode === 'replace') {
-      storageSet(STORAGE_KEYS.CHECKINS, sanitizedIncoming);
-      addedCount = sanitizedIncoming.length;
-      skippedCount = 0;
+    try {
+      if (mode === 'replace') {
+        const validMsIdSet = new Set(sanitizedMemberships.map((m) => m.id));
+        const finalCheckins = sanitizedIncomingCheckins.map((c) =>
+          c.venue_type === 'gym' && c.membership_id && validMsIdSet.has(c.membership_id)
+            ? c
+            : { ...c, membership_id: null }
+        );
+        const finalFavorites = sanitizedFavoritesRaw.map((f) => ({
+          ...f,
+          membership_id:
+            f.venue_type === 'gym' && f.membership_id && validMsIdSet.has(f.membership_id)
+              ? f.membership_id
+              : null,
+        }));
+        const finalPlans = sanitizedIncomingPlans.map((p) => ({
+          ...p,
+          membership_id:
+            p.venue_type === 'gym' && p.membership_id && validMsIdSet.has(p.membership_id)
+              ? p.membership_id
+              : null,
+        }));
 
-      if (sanitizedMembership) {
-        storageSet(STORAGE_KEYS.MEMBERSHIP, sanitizedMembership);
-        membershipUpdated = true;
-      }
-      if (sanitizedProfile) {
-        storageSet(STORAGE_KEYS.PROFILE, sanitizedProfile);
-      }
-    } else {
-      // merge mode: deduplicate by client_uuid without overwriting existing entries
-      const existingCheckins = currentState.checkins;
-      const existingUuids = new Set(existingCheckins.map((c) => c.client_uuid));
-      const existingIds = new Set(existingCheckins.map((c) => c.id));
-      const mergedCheckins = [...existingCheckins];
+        storageSet(STORAGE_KEYS.MEMBERSHIPS, sanitizedMemberships);
+        membershipsImported = sanitizedMemberships.length;
 
-      for (const item of sanitizedIncoming) {
-        if (existingUuids.has(item.client_uuid)) {
-          skippedCount += 1;
-          continue;
+        storageSet(STORAGE_KEYS.CHECKINS, finalCheckins);
+        addedCount = finalCheckins.length;
+        skippedCount = 0;
+
+        storageSet(STORAGE_KEYS.SCHEDULED_PLANS, finalPlans);
+        scheduledPlansImported = finalPlans.length;
+
+        const basePlan = sanitizedMembership || currentState.membership;
+        const nextPlan = {
+          ...basePlan,
+          saved_locations: sanitizedSavedLocations,
+          favorites: finalFavorites,
+        };
+        syncPlanMirrorFromMemberships(nextPlan, sanitizedMemberships);
+        membershipUpdated = Boolean(sanitizedMembership || sanitizedMemberships.length > 0);
+        favoritesImported = finalFavorites.length;
+
+        if (sanitizedProfile) {
+          storageSet(STORAGE_KEYS.PROFILE, sanitizedProfile);
         }
-        const safeItem = existingIds.has(item.id)
-          ? { ...item, id: generateUUID() }
-          : item;
-        existingUuids.add(safeItem.client_uuid);
-        existingIds.add(safeItem.id);
-        mergedCheckins.push(safeItem);
-        addedCount += 1;
-      }
+      } else {
+        // Merge mode
+        const existingMemberships = [...currentState.memberships];
+        const existingMsById = new Map(existingMemberships.map((m) => [m.id, m]));
+        const mergedMemberships = [...existingMemberships];
+        const v1MatchIdMap = new Map();
 
-      storageSet(STORAGE_KEYS.CHECKINS, mergedCheckins);
+        for (const incomingMs of sanitizedMemberships) {
+          if (existingMsById.has(incomingMs.id)) {
+            continue;
+          }
+          // For v1 auto-migrated membership, reuse an identical existing membership if name+dates+cost match
+          if (synthesizedV1MembershipId && incomingMs.id === synthesizedV1MembershipId) {
+            const identical = existingMemberships.find(
+              (m) =>
+                m.name === incomingMs.name &&
+                m.start_date === incomingMs.start_date &&
+                m.end_date === incomingMs.end_date &&
+                m.total_cost === incomingMs.total_cost
+            );
+            if (identical) {
+              v1MatchIdMap.set(incomingMs.id, identical.id);
+              continue;
+            }
+          }
+          if (mergedMemberships.length < MAX_MEMBERSHIPS) {
+            mergedMemberships.push(incomingMs);
+            existingMsById.set(incomingMs.id, incomingMs);
+            membershipsImported += 1;
+          }
+        }
+        storageSet(STORAGE_KEYS.MEMBERSHIPS, mergedMemberships);
 
-      if (sanitizedMembership) {
-        const localEmpty = existingCheckins.length === 0;
-        const incomingNewer =
-          String(sanitizedMembership.updated_at || '') >
-          String(currentState.membership.updated_at || '');
-        if (localEmpty || incomingNewer) {
-          storageSet(STORAGE_KEYS.MEMBERSHIP, sanitizedMembership);
-          membershipUpdated = true;
+        const validMsIdSet = new Set(mergedMemberships.map((m) => m.id));
+
+        // Merge checkins (dedupe by client_uuid)
+        const existingCheckins = currentState.checkins;
+        const existingUuids = new Set(existingCheckins.map((c) => c.client_uuid));
+        const existingIds = new Set(existingCheckins.map((c) => c.id));
+        const mergedCheckins = [...existingCheckins];
+
+        for (const item of sanitizedIncomingCheckins) {
+          if (existingUuids.has(item.client_uuid)) {
+            skippedCount += 1;
+            continue;
+          }
+          let resolvedMsId = item.membership_id;
+          if (resolvedMsId && v1MatchIdMap.has(resolvedMsId)) {
+            resolvedMsId = v1MatchIdMap.get(resolvedMsId);
+          }
+          if (item.venue_type !== 'gym' || !resolvedMsId || !validMsIdSet.has(resolvedMsId)) {
+            resolvedMsId = null;
+          }
+          const safeItem = {
+            ...item,
+            id: existingIds.has(item.id) ? generateUUID() : item.id,
+            membership_id: resolvedMsId,
+          };
+          existingUuids.add(safeItem.client_uuid);
+          existingIds.add(safeItem.id);
+          mergedCheckins.push(safeItem);
+          addedCount += 1;
+        }
+        storageSet(STORAGE_KEYS.CHECKINS, mergedCheckins);
+
+        // Merge scheduled_plans (dedupe by id, max 5000)
+        const existingPlans = currentState.scheduledPlans || [];
+        const existingPlanIds = new Set(existingPlans.map((p) => p.id));
+        const mergedPlans = [...existingPlans];
+        for (const incomingPlan of sanitizedIncomingPlans) {
+          if (
+            existingPlanIds.has(incomingPlan.id) ||
+            mergedPlans.length >= MAX_SCHEDULED_PLANS_IMPORT
+          ) {
+            continue;
+          }
+          let resolvedPlanMsId = incomingPlan.membership_id;
+          if (resolvedPlanMsId && v1MatchIdMap.has(resolvedPlanMsId)) {
+            resolvedPlanMsId = v1MatchIdMap.get(resolvedPlanMsId);
+          }
+          if (
+            incomingPlan.venue_type !== 'gym' ||
+            !resolvedPlanMsId ||
+            !validMsIdSet.has(resolvedPlanMsId)
+          ) {
+            resolvedPlanMsId = null;
+          }
+          existingPlanIds.add(incomingPlan.id);
+          mergedPlans.push({ ...incomingPlan, membership_id: resolvedPlanMsId });
+          scheduledPlansImported += 1;
+        }
+        storageSet(STORAGE_KEYS.SCHEDULED_PLANS, mergedPlans);
+
+        // Merge saved_locations (case-insensitive union, max 50)
+        const mergedSavedLocs = [...(currentState.membership.saved_locations || [])];
+        const locKeys = new Set(mergedSavedLocs.map((l) => l.toLowerCase()));
+        for (const loc of sanitizedSavedLocations) {
+          const key = loc.toLowerCase();
+          if (!locKeys.has(key) && mergedSavedLocs.length < MAX_LOCATIONS) {
+            locKeys.add(key);
+            mergedSavedLocs.push(loc);
+          }
+        }
+
+        // Merge favorites (dedupe by id, max 30)
+        const mergedFavorites = [...(currentState.membership.favorites || [])];
+        const favIds = new Set(mergedFavorites.map((f) => f.id));
+        for (const fav of sanitizedFavoritesRaw) {
+          if (favIds.has(fav.id) || mergedFavorites.length >= MAX_FAVORITES) continue;
+          let resolvedFavMsId = fav.membership_id;
+          if (resolvedFavMsId && v1MatchIdMap.has(resolvedFavMsId)) {
+            resolvedFavMsId = v1MatchIdMap.get(resolvedFavMsId);
+          }
+          if (fav.venue_type !== 'gym' || !resolvedFavMsId || !validMsIdSet.has(resolvedFavMsId)) {
+            resolvedFavMsId = null;
+          }
+          favIds.add(fav.id);
+          mergedFavorites.push({ ...fav, membership_id: resolvedFavMsId });
+          favoritesImported += 1;
+        }
+
+        // Decide global plan base
+        let basePlan = currentState.membership;
+        if (sanitizedMembership) {
+          const localEmpty = existingCheckins.length === 0;
+          const incomingNewer =
+            String(sanitizedMembership.updated_at || '') >
+            String(currentState.membership.updated_at || '');
+          if (localEmpty || incomingNewer) {
+            basePlan = sanitizedMembership;
+            membershipUpdated = true;
+          }
+        }
+
+        const nextPlan = {
+          ...basePlan,
+          saved_locations: mergedSavedLocs,
+          favorites: mergedFavorites,
+        };
+        syncPlanMirrorFromMemberships(nextPlan, mergedMemberships);
+
+        if (
+          sanitizedProfile &&
+          (currentState.checkins.length === 0 ||
+            currentState.profile.display_name === 'My Gym Diary')
+        ) {
+          storageSet(STORAGE_KEYS.PROFILE, sanitizedProfile);
         }
       }
-
-      if (
-        sanitizedProfile &&
-        (currentState.checkins.length === 0 || currentState.profile.display_name === 'My Gym Diary')
-      ) {
-        storageSet(STORAGE_KEYS.PROFILE, sanitizedProfile);
+    } catch (commitErr) {
+      // Atomic rollback on storage write failure
+      try {
+        storageSet(STORAGE_KEYS.PROFILE, rollbackSnapshot.profile);
+        storageSet(STORAGE_KEYS.MEMBERSHIP, rollbackSnapshot.membership);
+        storageSet(STORAGE_KEYS.MEMBERSHIPS, rollbackSnapshot.memberships);
+        storageSet(STORAGE_KEYS.CHECKINS, rollbackSnapshot.checkins);
+        storageSet(STORAGE_KEYS.SCHEDULED_PLANS, rollbackSnapshot.scheduledPlans);
+      } catch {
+        // Ignore secondary rollback failure
       }
+      throw commitErr;
     }
 
     return {
       addedCount,
       skippedCount,
       membershipUpdated,
+      membershipsImported,
+      favoritesImported,
+      scheduledPlansImported,
     };
   }
 
@@ -1481,6 +3423,7 @@ export const localEngine = (() => {
       'id',
       'checkin_date',
       'venue_type',
+      'membership_name',
       'category',
       'location_name',
       'workout_tags',
@@ -1497,6 +3440,7 @@ export const localEngine = (() => {
         sanitizeCsvCell(item.id),
         item.checkin_date,
         item.venue_type,
+        sanitizeCsvCell(item.membership_name),
         item.category,
         sanitizeCsvCell(item.location_name),
         sanitizeCsvCell(tagsJoined),
@@ -1522,8 +3466,11 @@ export const localEngine = (() => {
   function resetAllData() {
     storageRemove(STORAGE_KEYS.PROFILE);
     storageRemove(STORAGE_KEYS.MEMBERSHIP);
+    storageRemove(STORAGE_KEYS.MEMBERSHIPS);
     storageRemove(STORAGE_KEYS.CHECKINS);
+    storageRemove(STORAGE_KEYS.SCHEDULED_PLANS);
     storageRemove(PREFS_STORAGE_KEY);
+    storageRemove(NOTIFIED_PLANS_STORAGE_KEY);
     return ensureInitialized();
   }
 
@@ -1532,11 +3479,28 @@ export const localEngine = (() => {
     updateProfile,
     getMembership,
     updateMembership,
+    listMemberships,
+    createMembership,
+    updateMembershipItem,
+    deleteMembershipItem,
+    saveFavorite,
+    updateFavorite,
+    deleteFavorite,
+    addSavedLocation,
+    removeSavedLocation,
+    addMemberLocation,
     listCheckins,
     createCheckin,
     updateCheckin,
     deleteCheckin,
+    listScheduledPlans,
+    createScheduledPlan,
+    updateScheduledPlan,
+    checkinScheduledPlan,
+    deleteScheduledPlan,
     getAnalyticsSummary,
+    buildScheduledPlanIcs,
+    downloadScheduledPlanIcs,
     buildPlanIcs,
     downloadPlanIcs,
     buildGoogleLinks,

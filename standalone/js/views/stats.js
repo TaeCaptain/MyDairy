@@ -1,20 +1,23 @@
 /**
- * Stats & Membership View (สถิติ & เมมเบอร์) — Standalone Offline-First Edition
- * - Inline SVG Cost-per-Visit Trend Chart (monthly_trend)
- * - Gym vs Non-Gym Split stacked bar + counts
- * - 7-Category Breakdown horizontal progress bars with gym/non-gym split
- * - Gym Membership Settings Form with live target visits preview
- * - Local Profile Update + Offline Backup & Portability (Export JSON, Import & Merge/Replace JSON, Export CSV, Safe Reset)
+ * Stats & Membership View (สถิติ & เมมเบอร์) — Standalone Offline-First v2 Edition
+ * - Per-Member ROI Trend Chart with Member Switcher pills
+ * - Gym vs Non-Gym Split & 7-Category Breakdown
+ * - Multi-Member Management Section: Comparison Cards, Filter (Active / Archived / All), Add/Edit Modal with Inline Branches Tag Editor & Active/Archive Toggle, Safe Delete Modal
+ * - Non-Gym Saved Locations Manager ("สถานที่นอกยิมที่บันทึกไว้")
+ * - Local Profile Update + Offline Backup v2 (Export JSON v2, Import & Merge/Replace v1 & v2 JSON with 10MB guard, Export CSV, Safe Reset)
  */
 
 import { renderRoiTrendChartSvg } from '../charts.js';
 import { CATEGORIES, CATEGORY_MAP, COMMON_TIMEZONES } from '../constants.js';
 import { localEngine } from '../local-engine.js';
 import {
+  addDaysISO,
   closeModal,
   escapeHtml,
   formatCurrency,
   formatNumber,
+  formatThaiDate,
+  getTodayISO,
   iconSvg,
   openModal,
   showToast,
@@ -23,38 +26,21 @@ import {
 const COMMON_CURRENCIES = ['THB', 'USD', 'SGD', 'EUR', 'GBP', 'JPY'];
 
 export function renderStatsView(container, ctx) {
-  const { summary, membership, profile, onRefresh } = ctx;
+  const { summary, membership, profile, pendingAction, onRefresh } = ctx;
+  const membershipsRoi = summary.memberships_roi || [];
+  const allMemberships = ctx.memberships || membership?.memberships || [];
+  const todayIso = getTodayISO(profile?.timezone);
 
   const state = {
-    is_gym_member: Boolean(membership?.is_gym_member),
-    gym_name: membership?.gym_name || 'My Gym',
-    total_cost: membership?.total_cost ?? 18000,
-    currency: membership?.currency || 'THB',
-    start_date: membership?.start_date || '',
-    end_date: membership?.end_date || '',
-    target_cost_per_visit:
-      membership?.target_cost_per_visit !== null && membership?.target_cost_per_visit !== undefined
-        ? String(membership.target_cost_per_visit)
-        : '',
+    selectedChartMemberId:
+      membershipsRoi.find((r) => r.is_active)?.membership_id ||
+      membershipsRoi[0]?.membership_id ||
+      null,
+    memberFilter: 'all', // 'all' | 'active' | 'archived'
     importMode: 'merge', // 'merge' | 'replace'
     importing: false,
-    savingMembership: false,
     savingProfile: false,
   };
-
-  function computeLiveTargetHint() {
-    const cost = Number(state.total_cost);
-    const target = Number(state.target_cost_per_visit);
-    if (!state.is_gym_member) {
-      return 'ปิดโหมดสมาชิกยิมอยู่ — หน้าหลักจะแสดงโหมดออกกำลังกายทั่วไป';
-    }
-    if (cost > 0 && target > 0) {
-      const visitsNeeded = Math.ceil(cost / target);
-      const perWeek = (visitsNeeded / 52).toFixed(1);
-      return `ต้องเข้ายิมอย่างน้อย ${formatNumber(visitsNeeded)} ครั้ง/ปี (~${perWeek} ครั้ง/สัปดาห์) เพื่อให้ได้ต้นทุนไม่เกิน ${formatCurrency(target, state.currency, 0)}/ครั้ง`;
-    }
-    return 'ใส่ "เป้าหมายต้นทุนต่อครั้ง" เพื่อดูจำนวนครั้งที่ต้องเข้ายิมต่อปีแบบเรียลไทม์';
-  }
 
   function readFileAsText(file) {
     if (typeof file.text === 'function') {
@@ -68,18 +54,425 @@ export function renderStatsView(container, ctx) {
     });
   }
 
+  function computeTargetHint(totalCostRaw, targetRaw, currency, startDate, endDate) {
+    const cost = Number(totalCostRaw);
+    const target = Number(targetRaw);
+    if (cost > 0 && target > 0) {
+      const visitsNeeded = Math.ceil(cost / target);
+      let weeks = 52;
+      if (startDate && endDate && endDate >= startDate) {
+        const s = new Date(startDate + 'T00:00:00Z');
+        const e = new Date(endDate + 'T00:00:00Z');
+        const days = Math.max(1, Math.round((e - s) / 86400000) + 1);
+        weeks = Math.max(days / 7, 1);
+      }
+      const perWeek = (visitsNeeded / weeks).toFixed(1);
+      return `ต้องเข้ายิมอย่างน้อย ${formatNumber(visitsNeeded)} ครั้ง (~${perWeek} ครั้ง/สัปดาห์) เพื่อให้ได้ต้นทุนไม่เกิน ${formatCurrency(target, currency || 'THB', 0)}/ครั้ง`;
+    }
+    return 'ใส่ "เป้าหมายต้นทุนต่อครั้ง" เพื่อดูจำนวนครั้งที่ต้องเข้ายิมแบบเรียลไทม์';
+  }
+
+  function openMembershipModal(existing = null) {
+    const isEdit = Boolean(existing);
+    const initial = existing
+      ? {
+          name: existing.name,
+          total_cost: existing.total_cost,
+          currency: existing.currency || 'THB',
+          start_date: existing.start_date,
+          end_date: existing.end_date,
+          target_cost_per_visit:
+            existing.target_cost_per_visit !== null && existing.target_cost_per_visit !== undefined
+              ? String(existing.target_cost_per_visit)
+              : '',
+          default_category: existing.default_category || '',
+          locations: [...(existing.locations || [])],
+          is_active: Boolean(existing.is_active),
+        }
+      : {
+          name: '',
+          total_cost: 18000,
+          currency: 'THB',
+          start_date: todayIso,
+          end_date: addDaysISO(todayIso, 365),
+          target_cost_per_visit: '150',
+          default_category: '',
+          locations: [],
+          is_active: true,
+        };
+
+    const modalState = {
+      locations: [...initial.locations],
+      is_active: initial.is_active,
+    };
+
+    const currencyOptions = [...COMMON_CURRENCIES];
+    if (initial.currency && !currencyOptions.includes(initial.currency)) {
+      currencyOptions.unshift(initial.currency);
+    }
+
+    openModal({
+      title: isEdit ? `แก้ไขสมาชิก — ${existing.name}` : 'เพิ่มสมาชิกยิมใหม่',
+      bodyHtml: `
+        <form id="member-crud-form" class="form-stack">
+          <div class="field">
+            <label class="field-label" for="mm-name">ชื่อสมาชิก / ฟิตเนส</label>
+            <input
+              id="mm-name"
+              name="name"
+              type="text"
+              maxlength="120"
+              required
+              class="input"
+              placeholder="เช่น Fitness First 1 ปี, Stonegoat Climbing"
+              value="${escapeHtml(initial.name)}"
+            />
+          </div>
+
+          <div class="form-grid-2">
+            <div class="field">
+              <label class="field-label" for="mm-cost">ค่าสมาชิกทั้งหมด</label>
+              <input
+                id="mm-cost"
+                name="total_cost"
+                type="number"
+                min="0"
+                step="any"
+                required
+                class="input tabular-nums"
+                value="${escapeHtml(initial.total_cost)}"
+              />
+            </div>
+            <div class="field">
+              <label class="field-label" for="mm-currency">สกุลเงิน</label>
+              <select id="mm-currency" name="currency" class="select">
+                ${currencyOptions
+                  .map(
+                    (cur) =>
+                      `<option value="${escapeHtml(cur)}" ${initial.currency === cur ? 'selected' : ''}>${escapeHtml(cur)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="field">
+              <label class="field-label" for="mm-start">วันเริ่มสัญญา</label>
+              <input id="mm-start" name="start_date" type="date" required class="input" value="${escapeHtml(initial.start_date)}" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="mm-end">วันสิ้นสุดสัญญา</label>
+              <input id="mm-end" name="end_date" type="date" required class="input" value="${escapeHtml(initial.end_date)}" />
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="field">
+              <label class="field-label" for="mm-target">เป้าหมายต้นทุน/ครั้ง (ไม่บังคับ)</label>
+              <input
+                id="mm-target"
+                name="target_cost_per_visit"
+                type="number"
+                min="1"
+                step="any"
+                class="input tabular-nums"
+                placeholder="เช่น 150"
+                value="${escapeHtml(initial.target_cost_per_visit)}"
+              />
+            </div>
+            <div class="field">
+              <label class="field-label" for="mm-default-cat">ประเภทกีฬาเริ่มต้น</label>
+              <select id="mm-default-cat" name="default_category" class="select">
+                <option value="" ${!initial.default_category ? 'selected' : ''}>ไม่ระบุ</option>
+                ${CATEGORIES.map(
+                  (cat) => `
+                  <option value="${escapeHtml(cat.key)}" ${initial.default_category === cat.key ? 'selected' : ''}>
+                    ${escapeHtml(cat.label)}
+                  </option>
+                `
+                ).join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="roi-target-hint-box tabular-nums" id="mm-live-hint">
+            ${escapeHtml(
+              computeTargetHint(
+                initial.total_cost,
+                initial.target_cost_per_visit,
+                initial.currency,
+                initial.start_date,
+                initial.end_date
+              )
+            )}
+          </div>
+
+          <!-- Branches / Locations Tag Editor -->
+          <div class="field">
+            <label class="field-label" for="mm-branch-input">สาขา / สถานที่ของสมาชิกนี้</label>
+            <div class="inline-add-row">
+              <input
+                id="mm-branch-input"
+                type="text"
+                maxlength="120"
+                class="input"
+                placeholder="เช่น พระราม 9, อโศก, สยาม"
+              />
+              <button type="button" class="btn btn-secondary" id="mm-add-branch-btn">+ เพิ่ม</button>
+            </div>
+            <div class="removable-chips-wrap" id="mm-branches-list"></div>
+          </div>
+
+          <!-- Active / Archive Toggle -->
+          <div class="switch-row">
+            <div>
+              <div style="font-weight: var(--weight-semibold); font-size: var(--text-sm);">สถานะสมาชิก (ใช้งานอยู่)</div>
+              <div class="text-xs text-muted">ปิดเพื่อเก็บถาวร (Archive) — ซ่อนจากหน้าเช็กอินแต่เก็บประวัติไว้ครบ</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              id="mm-toggle-active"
+              class="toggle-switch"
+              aria-checked="${modalState.is_active}"
+              aria-label="สถานะใช้งานสมาชิกยิม"
+            >
+              <span class="toggle-switch-knob"></span>
+            </button>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-modal-cancel>ยกเลิก</button>
+            <button type="submit" class="btn btn-primary" id="mm-submit-btn">บันทึกสมาชิก</button>
+          </div>
+        </form>
+      `,
+      onMount(panel) {
+        panel.querySelector('[data-modal-cancel]')?.addEventListener('click', closeModal);
+
+        const costEl = panel.querySelector('#mm-cost');
+        const targetEl = panel.querySelector('#mm-target');
+        const curEl = panel.querySelector('#mm-currency');
+        const startEl = panel.querySelector('#mm-start');
+        const endEl = panel.querySelector('#mm-end');
+        const hintEl = panel.querySelector('#mm-live-hint');
+
+        const updateHint = () => {
+          if (!hintEl) return;
+          hintEl.textContent = computeTargetHint(
+            costEl?.value,
+            targetEl?.value,
+            curEl?.value,
+            startEl?.value,
+            endEl?.value
+          );
+        };
+        [costEl, targetEl, startEl, endEl].forEach((el) =>
+          el?.addEventListener('input', updateHint)
+        );
+        curEl?.addEventListener('change', updateHint);
+
+        // Branches Tag Editor
+        const branchInput = panel.querySelector('#mm-branch-input');
+        const addBranchBtn = panel.querySelector('#mm-add-branch-btn');
+        const branchesHost = panel.querySelector('#mm-branches-list');
+
+        const renderBranches = () => {
+          if (!branchesHost) return;
+          if (modalState.locations.length === 0) {
+            branchesHost.innerHTML = `<span class="text-xs text-muted">ยังไม่ได้เพิ่มสาขา — พิมพ์ชื่อสาขาด้านบนแล้วกด "+ เพิ่ม"</span>`;
+            return;
+          }
+          branchesHost.innerHTML = modalState.locations
+            .map(
+              (loc, idx) => `
+              <span class="chip-removable" data-venue="gym">
+                <span>${escapeHtml(loc)}</span>
+                <button
+                  type="button"
+                  class="chip-remove-x"
+                  data-remove-branch-idx="${idx}"
+                  aria-label="ลบสาขา ${escapeHtml(loc)}"
+                >×</button>
+              </span>
+            `
+            )
+            .join('');
+
+          branchesHost.querySelectorAll('[data-remove-branch-idx]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const idx = Number(btn.getAttribute('data-remove-branch-idx'));
+              modalState.locations.splice(idx, 1);
+              renderBranches();
+            });
+          });
+        };
+
+        const addBranch = () => {
+          const val = String(branchInput?.value || '').trim();
+          if (!val) return;
+          if (val.length > 120) {
+            showToast('ชื่อสาขาต้องไม่เกิน 120 ตัวอักษร', 'error');
+            return;
+          }
+          if (modalState.locations.some((l) => l.toLowerCase() === val.toLowerCase())) {
+            if (branchInput) branchInput.value = '';
+            return;
+          }
+          if (modalState.locations.length >= 50) {
+            showToast('เพิ่มสาขาได้สูงสุด 50 แห่งต่อสมาชิก', 'error');
+            return;
+          }
+          modalState.locations.push(val);
+          if (branchInput) {
+            branchInput.value = '';
+            branchInput.focus();
+          }
+          renderBranches();
+        };
+
+        addBranchBtn?.addEventListener('click', addBranch);
+        branchInput?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            addBranch();
+          }
+        });
+        renderBranches();
+
+        // Active toggle
+        const toggleActiveBtn = panel.querySelector('#mm-toggle-active');
+        toggleActiveBtn?.addEventListener('click', () => {
+          modalState.is_active = !modalState.is_active;
+          toggleActiveBtn.setAttribute('aria-checked', String(modalState.is_active));
+        });
+
+        // Submit form
+        panel.querySelector('#member-crud-form')?.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.currentTarget);
+          const submitBtn = panel.querySelector('#mm-submit-btn');
+
+          // Include any unsaved text sitting in branch input so users don't lose it
+          const pendingBranch = String(branchInput?.value || '').trim();
+          if (
+            pendingBranch &&
+            pendingBranch.length <= 120 &&
+            modalState.locations.length < 50 &&
+            !modalState.locations.some((l) => l.toLowerCase() === pendingBranch.toLowerCase())
+          ) {
+            modalState.locations.push(pendingBranch);
+          }
+
+          const name = String(fd.get('name') || '').trim();
+          const totalCost = Number(fd.get('total_cost'));
+          const currency = String(fd.get('currency') || 'THB').trim();
+          const startDate = String(fd.get('start_date') || '');
+          const endDate = String(fd.get('end_date') || '');
+          const targetRaw = String(fd.get('target_cost_per_visit') || '').trim();
+          const targetCost = targetRaw ? Number(targetRaw) : null;
+          const defaultCat = String(fd.get('default_category') || '').trim() || null;
+
+          if (!name) {
+            showToast('กรุณากรอกชื่อสมาชิก / ฟิตเนส', 'error');
+            return;
+          }
+          if (!Number.isFinite(totalCost) || totalCost < 0) {
+            showToast('ค่าสมาชิกต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป', 'error');
+            return;
+          }
+          if (targetCost !== null && (!Number.isFinite(targetCost) || targetCost <= 0)) {
+            showToast('เป้าหมายต้นทุนต่อครั้งต้องมากกว่า 0', 'error');
+            return;
+          }
+          if (endDate < startDate) {
+            showToast('วันสิ้นสุดสัญญาต้องไม่ก่อนวันเริ่มสัญญา', 'error');
+            return;
+          }
+
+          if (submitBtn) submitBtn.disabled = true;
+          try {
+            const payload = {
+              name,
+              total_cost: totalCost,
+              currency,
+              start_date: startDate,
+              end_date: endDate,
+              target_cost_per_visit: targetCost,
+              default_category: defaultCat,
+              locations: modalState.locations,
+              is_active: modalState.is_active,
+            };
+
+            if (isEdit) {
+              localEngine.updateMembershipItem(existing.id, payload);
+              showToast(`อัปเดตสมาชิก '${name}' เรียบร้อย!`, 'success');
+            } else {
+              localEngine.createMembership(payload);
+              showToast(`เพิ่มสมาชิก '${name}' เรียบร้อย!`, 'success');
+            }
+            closeModal();
+            onRefresh();
+          } catch (err) {
+            showToast(err?.message || 'ไม่สามารถบันทึกข้อมูลสมาชิกได้', 'error');
+            if (submitBtn) submitBtn.disabled = false;
+          }
+        });
+      },
+    });
+  }
+
+  function openDeleteMembershipModal(member) {
+    openModal({
+      title: 'ยืนยันการลบสมาชิกยิม',
+      bodyHtml: `
+        <div class="stack">
+          <p class="text-sm text-secondary" style="margin: 0;">
+            คุณต้องการลบการ์ดสัญญา <strong>${escapeHtml(member.name)}</strong> ใช่หรือไม่?
+          </p>
+          <div class="alert-banner severity-info" role="status">
+            <div class="alert-body">
+              <p class="alert-title">ประวัติการออกกำลังกายจะไม่ถูกลบ</p>
+              <p class="alert-message">บันทึกการเช็กอินเดิมทั้งหมดของคุณยังคงถูกเก็บไว้ในปฏิทินและสถิติอย่างปลอดภัย (หรือเลือก "แก้ไข → ปิดสถานะใช้งาน" เพื่อเก็บถาวรแทนการลบ)</p>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-modal-cancel>ยกเลิก</button>
+            <button type="button" class="btn btn-danger-outline" id="btn-confirm-del-member">ลบสมาชิกนี้</button>
+          </div>
+        </div>
+      `,
+      onMount(panel) {
+        panel.querySelector('[data-modal-cancel]')?.addEventListener('click', closeModal);
+        panel.querySelector('#btn-confirm-del-member')?.addEventListener('click', (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            localEngine.deleteMembershipItem(member.id);
+            closeModal();
+            showToast(`ลบสมาชิก '${member.name}' เรียบร้อยแล้ว`, 'success');
+            onRefresh();
+          } catch (err) {
+            showToast(err?.message || 'ไม่สามารถลบสมาชิกได้', 'error');
+            e.currentTarget.disabled = false;
+          }
+        });
+      },
+    });
+  }
+
   function openResetConfirmModal() {
     openModal({
       title: 'ยืนยันการล้างข้อมูลในเครื่อง',
       bodyHtml: `
         <div class="stack">
           <p class="text-sm text-secondary" style="margin: 0;">
-            การดำเนินการนี้จะลบประวัติการออกกำลังกาย ตารางประจำสัปดาห์ และการตั้งค่าสมาชิกยิมทั้งหมดที่เก็บอยู่ในเบราว์เซอร์เครื่องนี้ และเริ่มต้นใหม่ด้วยค่าตั้งต้น
+            การดำเนินการนี้จะลบประวัติการออกกำลังกาย สมาชิกยิมทุกใบ ทางลัดเช็กอิน สถานที่ที่บันทึกไว้ และตารางประจำสัปดาห์ทั้งหมดในเครื่องนี้ แล้วรีเซ็ตกลับเป็นค่าตั้งต้น
           </p>
           <div class="alert-banner severity-warning" role="status">
             <div class="alert-body">
               <p class="alert-title">แนะนำให้สำรองข้อมูลก่อนล้าง</p>
-              <p class="alert-message">หากยังไม่ได้เก็บสำรอง กรุณากด "สำรองข้อมูลลงไฟล์ (Export JSON)" ลง iCloud Drive ก่อนล้างข้อมูล</p>
+              <p class="alert-message">หากยังไม่ได้เก็บสำรอง กรุณากด "สำรองข้อมูลลงไฟล์ (Export JSON v2)" ลง iCloud Drive ก่อนล้างข้อมูล</p>
             </div>
           </div>
           <div class="modal-footer">
@@ -104,12 +497,118 @@ export function renderStatsView(container, ctx) {
     });
   }
 
+  function renderMemberComparisonCard(mRoi) {
+    const currency = mRoi.currency || 'THB';
+    const hasVisits = mRoi.gym_visits_in_period > 0 && mRoi.current_cost_per_visit !== null;
+    const isOnTarget =
+      hasVisits &&
+      mRoi.target_cost_per_visit !== null &&
+      mRoi.current_cost_per_visit <= mRoi.target_cost_per_visit;
+    const progressPct =
+      mRoi.visit_progress_pct !== null && mRoi.visit_progress_pct !== undefined
+        ? Math.min(100, Math.max(0, Number(mRoi.visit_progress_pct)))
+        : Math.min(100, Math.max(0, Number(mRoi.time_progress_pct || 0)));
+    const defaultCat = mRoi.default_category ? CATEGORY_MAP[mRoi.default_category] : null;
+    const branches = mRoi.locations || [];
+
+    return `
+      <article class="member-card ${mRoi.is_active ? '' : 'is-archived'}">
+        <div class="member-card-top">
+          <div class="member-card-heading">
+            <h3 class="member-card-title">${escapeHtml(mRoi.name)}</h3>
+            <div class="member-card-badges">
+              <span class="member-status-badge ${mRoi.is_active ? 'is-active' : 'is-archived'}">
+                ${mRoi.is_active ? 'ใช้งานอยู่' : 'เก็บถาวร'}
+              </span>
+              ${
+                defaultCat
+                  ? `<span class="token-pill" data-category="${escapeHtml(defaultCat.key)}" style="padding: 1px 7px; font-size: 11px;">
+                      ${escapeHtml(defaultCat.shortLabel)}
+                    </span>`
+                  : ''
+              }
+            </div>
+          </div>
+
+          <div class="member-card-actions">
+            <button type="button" class="btn btn-ghost btn-sm" style="min-height: 40px;" data-edit-member="${escapeHtml(mRoi.membership_id)}">แก้ไข</button>
+            <button type="button" class="btn btn-ghost btn-sm" style="min-height: 40px; color: var(--status-danger-fg);" data-delete-member="${escapeHtml(mRoi.membership_id)}">ลบ</button>
+          </div>
+        </div>
+
+        <div class="member-kpi-row tabular-nums">
+          <div>
+            <div class="member-kpi-label">ต้นทุน/ครั้ง</div>
+            <div class="member-kpi-value ${isOnTarget ? 'is-on-target' : ''}">
+              ${hasVisits ? escapeHtml(formatCurrency(mRoi.current_cost_per_visit, currency, 0)) : 'ยังไม่มี'}
+            </div>
+            <div class="member-kpi-sub">
+              ${mRoi.target_cost_per_visit ? `เป้า ${escapeHtml(formatCurrency(mRoi.target_cost_per_visit, currency, 0))}` : 'ยังไม่ตั้งเป้า'}
+            </div>
+          </div>
+
+          <div>
+            <div class="member-kpi-label">เข้ายิมแล้ว</div>
+            <div class="member-kpi-value">${formatNumber(mRoi.gym_visits_in_period)} ครั้ง</div>
+            <div class="member-kpi-sub">
+              ${mRoi.target_visits_needed ? `/ ${formatNumber(mRoi.target_visits_needed)} เป้า` : 'ในรอบสัญญา'}
+            </div>
+          </div>
+
+          <div>
+            <div class="member-kpi-label">คงเหลือ</div>
+            <div class="member-kpi-value">
+              ${mRoi.days_remaining > 0 ? `${formatNumber(mRoi.days_remaining)} วัน` : 'สิ้นสุดแล้ว'}
+            </div>
+            <div class="member-kpi-sub">เวลา ${Math.round(mRoi.time_progress_pct || 0)}%</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="progress-track" style="height: 7px;" role="progressbar" aria-valuenow="${Math.round(progressPct)}" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-fill" style="width: ${progressPct.toFixed(1)}%;"></div>
+          </div>
+          <div class="text-xs text-muted tabular-nums" style="margin-top: 6px;">
+            ${escapeHtml(formatThaiDate(mRoi.start_date, { includeWeekday: false }))} – ${escapeHtml(formatThaiDate(mRoi.end_date, { includeWeekday: false }))} • ${escapeHtml(formatCurrency(mRoi.total_cost, currency, 0))}
+          </div>
+        </div>
+
+        <div class="member-branches-row">
+          <span class="text-xs text-muted">สาขา/สถานที่:</span>
+          ${
+            branches.length > 0
+              ? branches
+                  .map((b) => `<span class="branch-tag">${escapeHtml(b)}</span>`)
+                  .join('')
+              : `<span class="text-xs text-muted">ยังไม่ได้เพิ่มสาขา</span>`
+          }
+        </div>
+      </article>
+    `;
+  }
+
   function draw() {
     const overall = summary.overall_stats;
-    const roi = summary.membership_roi;
     const total = overall.total_workouts || 0;
     const gymPct = total > 0 ? Math.round((overall.gym_workouts / total) * 100) : 0;
     const nonGymPct = total > 0 ? 100 - gymPct : 0;
+
+    const selectedChartRoi =
+      membershipsRoi.find((r) => r.membership_id === state.selectedChartMemberId) ||
+      membershipsRoi.find((r) => r.is_active) ||
+      membershipsRoi[0] ||
+      null;
+
+    const activeCount = membershipsRoi.filter((m) => m.is_active).length;
+    const archivedCount = membershipsRoi.length - activeCount;
+
+    const visibleMembersRoi = membershipsRoi.filter((m) => {
+      if (state.memberFilter === 'active') return m.is_active;
+      if (state.memberFilter === 'archived') return !m.is_active;
+      return true;
+    });
+
+    const savedNonGymLocations = membership?.saved_locations || [];
 
     const breakdownMap = new Map(
       (summary.category_breakdown || []).map((item) => [item.category, item])
@@ -129,57 +628,83 @@ export function renderStatsView(container, ctx) {
 
     const hasCustomTz =
       profile?.timezone && !COMMON_TIMEZONES.some((tz) => tz.value === profile.timezone);
-    const currencyOptions = [...COMMON_CURRENCIES];
-    if (membership?.currency && !currencyOptions.includes(membership.currency)) {
-      currencyOptions.unshift(membership.currency);
-    }
-    if (state.currency && !currencyOptions.includes(state.currency)) {
-      currencyOptions.unshift(state.currency);
-    }
 
     container.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">สถิติ &amp; ตั้งค่าสมาชิกยิม</h1>
-          <p class="page-subtitle">วิเคราะห์ต้นทุนเมมเบอร์ แยกสัดส่วนกีฬา ตั้งค่าสัญญา และสำรองข้อมูลข้ามเครื่อง</p>
+          <h1 class="page-title">สถิติ &amp; จัดการสมาชิกยิม</h1>
+          <p class="page-subtitle">เปรียบเทียบความคุ้มค่าสมาชิกหลายใบ จัดการสาขา สถานที่นอกยิม และสำรองข้อมูล v2</p>
         </div>
       </div>
 
       <div class="stack">
-        <!-- Cost-per-Visit Trend Chart -->
+        <!-- 1. Per-Member ROI Trend Chart -->
         <section class="card" aria-labelledby="roi-trend-heading">
-          <div class="card-header">
+          <div class="card-header" style="margin-bottom: var(--space-3);">
             <div>
               <h2 id="roi-trend-heading" class="card-title">แนวโน้มต้นทุนเฉลี่ยต่อครั้ง (Gym ROI Trend)</h2>
               <p class="card-subtitle">
                 ${
-                  roi.is_gym_member
-                    ? `ต้นทุนสะสมรายเดือนของ ${escapeHtml(roi.gym_name)} (ยิ่งเข้ายิมสม่ำเสมอ กราฟยิ่งลดลง)`
-                    : 'เปิดโหมดสมาชิกยิมด้านล่างเพื่อติดตามกราฟต้นทุนต่อครั้ง'
+                  selectedChartRoi
+                    ? `ต้นทุนสะสมรายเดือนของ ${escapeHtml(selectedChartRoi.name)} (ยิ่งเข้ายิมสม่ำเสมอ กราฟยิ่งลดลง)`
+                    : 'เพิ่มสมาชิกยิมด้านล่างเพื่อติดตามกราฟต้นทุนต่อครั้ง'
                 }
               </p>
             </div>
             ${
-              roi.is_gym_member && roi.current_cost_per_visit !== null
-                ? `<span class="token-pill tabular-nums" data-venue="gym">ปัจจุบัน ${escapeHtml(formatCurrency(roi.current_cost_per_visit, roi.currency, 0))}/ครั้ง</span>`
+              selectedChartRoi && selectedChartRoi.current_cost_per_visit !== null
+                ? `<span class="token-pill tabular-nums" data-venue="gym">ปัจจุบัน ${escapeHtml(formatCurrency(selectedChartRoi.current_cost_per_visit, selectedChartRoi.currency, 0))}/ครั้ง</span>`
                 : ''
             }
           </div>
 
           ${
-            roi.is_gym_member
-              ? renderRoiTrendChartSvg(summary.monthly_trend, roi.target_cost_per_visit, roi.currency)
+            membershipsRoi.length > 1
+              ? `
+            <div class="h-scroll-strip member-switcher-strip" role="tablist" aria-label="เลือกสมาชิกเพื่อแสดงกราฟ ROI">
+              ${membershipsRoi
+                .map((m) => {
+                  const sel = selectedChartRoi && m.membership_id === selectedChartRoi.membership_id;
+                  return `
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected="${sel}"
+                      class="member-switch-pill ${sel ? 'is-active' : ''}"
+                      data-chart-member="${escapeHtml(m.membership_id)}"
+                    >
+                      <span>${escapeHtml(m.name)}${m.is_active ? '' : ' (เก็บถาวร)'}</span>
+                    </button>
+                  `;
+                })
+                .join('')}
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            selectedChartRoi
+              ? renderRoiTrendChartSvg(
+                  selectedChartRoi.monthly_trend,
+                  selectedChartRoi.target_cost_per_visit,
+                  selectedChartRoi.currency
+                )
               : `
             <div class="empty-state">
-              <p class="empty-state-title">กำลังใช้งานโหมดออกกำลังกายทั่วไป</p>
-              <p class="empty-state-desc">หากต้องการดูกราฟต้นทุนต่อครั้งของสมาชิกยิม สามารถเปิดใช้งานได้ในฟอร์มตั้งค่าสมาชิกยิมด้านล่าง</p>
+              <p class="empty-state-title">ยังไม่มีสมาชิกยิมในระบบ</p>
+              <p class="empty-state-desc">เพิ่มสมาชิกฟิตเนส คลับปีนผา หรือสระว่ายน้ำ เพื่อติดตามกราฟต้นทุนต่อครั้ง</p>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-empty-chart-add-member">
+                ${iconSvg('icon-plus', 'icon-sm')}
+                <span>เพิ่มสมาชิกแรก</span>
+              </button>
             </div>
           `
           }
         </section>
 
+        <!-- 2. Gym vs Non-Gym Split & 7-Category Breakdown -->
         <div class="bento-2col">
-          <!-- Gym vs Non-Gym Split Card -->
           <section class="card" aria-labelledby="venue-split-heading">
             <div class="card-header">
               <div>
@@ -218,7 +743,6 @@ export function renderStatsView(container, ctx) {
             </div>
           </section>
 
-          <!-- 7-Category Breakdown Card -->
           <section class="card" aria-labelledby="cat-breakdown-heading">
             <div class="card-header">
               <div>
@@ -262,129 +786,105 @@ export function renderStatsView(container, ctx) {
           </section>
         </div>
 
-        <!-- Gym Membership Settings Form -->
-        <section class="card" aria-labelledby="membership-settings-heading">
+        <!-- 3. Multi-Member Comparison & Management Section -->
+        <section class="card" id="memberships-section" aria-labelledby="memberships-heading">
           <div class="card-header">
             <div>
-              <h2 id="membership-settings-heading" class="card-title">ตั้งค่าสมาชิกยิมรายปี (ROI Mode)</h2>
-              <p class="card-subtitle">ปรับค่าสมาชิก รอบสัญญา และเป้าหมายต้นทุนต่อครั้ง หรือปิดหากไม่ได้เป็นสมาชิกยิม</p>
+              <div class="row-inline">
+                <h2 id="memberships-heading" class="card-title">สมาชิกยิมทั้งหมด</h2>
+                <span class="token-pill tabular-nums" data-venue="gym">${formatNumber(membershipsRoi.length)} ใบ</span>
+              </div>
+              <p class="card-subtitle">เปรียบเทียบความคุ้มค่าแต่ละใบ จัดการสาขา และเก็บถาวรสัญญาที่หมดอายุแล้ว</p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" style="min-height: 40px;" id="btn-add-membership">
+              ${iconSvg('icon-plus', 'icon-sm')}
+              <span>เพิ่มสมาชิกใหม่</span>
+            </button>
+          </div>
+
+          ${
+            archivedCount > 0
+              ? `
+            <div class="pill-group" role="group" aria-label="กรองสถานะสมาชิก" style="margin-bottom: var(--space-4);">
+              <button type="button" class="filter-pill ${state.memberFilter === 'active' ? 'is-active' : ''}" data-member-filter="active">กำลังใช้งาน (${formatNumber(activeCount)})</button>
+              <button type="button" class="filter-pill ${state.memberFilter === 'archived' ? 'is-active' : ''}" data-member-filter="archived">เก็บถาวร (${formatNumber(archivedCount)})</button>
+              <button type="button" class="filter-pill ${state.memberFilter === 'all' ? 'is-active' : ''}" data-member-filter="all">ทั้งหมด (${formatNumber(membershipsRoi.length)})</button>
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            visibleMembersRoi.length === 0
+              ? `
+            <div class="empty-state">
+              <div class="empty-state-icon">${iconSvg('icon-venue-gym', 'icon-lg')}</div>
+              <p class="empty-state-title">${
+                membershipsRoi.length === 0
+                  ? 'ยังไม่มีสมาชิกยิมที่บันทึกไว้'
+                  : 'ไม่พบสมาชิกในหมวดนี้'
+              }</p>
+              <p class="empty-state-desc">เพิ่มสมาชิกฟิตเนส คลับปีนผา หรือคลาสออกกำลังกาย เพื่อติดตามต้นทุนต่อครั้งแยกแต่ละใบ</p>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-empty-add-member">
+                ${iconSvg('icon-plus', 'icon-sm')}
+                <span>เพิ่มสมาชิกแรก</span>
+              </button>
+            </div>
+          `
+              : `
+            <div class="members-grid">
+              ${visibleMembersRoi.map((mRoi) => renderMemberComparisonCard(mRoi)).join('')}
+            </div>
+          `
+          }
+        </section>
+
+        <!-- 4. Non-Gym Saved Locations Manager -->
+        <section class="card" id="saved-locations-card" aria-labelledby="saved-locations-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="saved-locations-heading" class="card-title">สถานที่นอกยิมที่บันทึกไว้</h2>
+              <p class="card-subtitle">สถานที่ออกกำลังกายนอกยิมที่จะแสดงเป็นปุ่มเลือกด่วนตอนเช็กอินและวางแผน (ส่วนสาขายิมจัดการได้ในการ์ดสมาชิกแต่ละใบ)</p>
             </div>
           </div>
 
-          <form id="membership-form" class="form-stack">
-            <div class="switch-row">
-              <div>
-                <div style="font-weight: var(--weight-semibold); font-size: var(--text-sm);">เปิดใช้งานการติดตามสมาชิกยิม (ROI Mode)</div>
-                <div class="text-xs text-muted">ปิดได้ทุกเมื่อโดยไม่ลบประวัติการออกกำลังกายเดิม</div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                id="toggle-gym-member"
-                class="toggle-switch"
-                aria-checked="${state.is_gym_member}"
-                aria-label="เปิดหรือปิดโหมดสมาชิกยิม"
-              >
-                <span class="toggle-switch-knob"></span>
-              </button>
-            </div>
-
-            <div class="form-grid-2">
-              <div class="field">
-                <label class="field-label" for="ms-gym-name">ชื่อฟิตเนส / ยิม</label>
-                <input
-                  id="ms-gym-name"
-                  name="gym_name"
-                  type="text"
-                  maxlength="120"
-                  required
-                  class="input"
-                  value="${escapeHtml(state.gym_name)}"
-                  ${!state.is_gym_member ? 'disabled' : ''}
-                />
-              </div>
-
-              <div class="form-grid-2">
-                <div class="field">
-                  <label class="field-label" for="ms-total-cost">ค่าสมาชิกรวมตลอดสัญญา</label>
-                  <input
-                    id="ms-total-cost"
-                    name="total_cost"
-                    type="number"
-                    min="0"
-                    step="any"
-                    required
-                    class="input tabular-nums"
-                    value="${escapeHtml(state.total_cost)}"
-                    ${!state.is_gym_member ? 'disabled' : ''}
-                  />
-                </div>
-                <div class="field">
-                  <label class="field-label" for="ms-currency">สกุลเงิน</label>
-                  <select id="ms-currency" name="currency" class="select" ${!state.is_gym_member ? 'disabled' : ''}>
-                    ${currencyOptions
-                      .map(
-                        (cur) =>
-                          `<option value="${escapeHtml(cur)}" ${state.currency === cur ? 'selected' : ''}>${escapeHtml(cur)}</option>`
-                      )
-                      .join('')}
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <div class="form-grid-2">
-              <div class="field">
-                <label class="field-label" for="ms-start-date">วันเริ่มสัญญา</label>
-                <input
-                  id="ms-start-date"
-                  name="start_date"
-                  type="date"
-                  required
-                  class="input"
-                  value="${escapeHtml(state.start_date)}"
-                  ${!state.is_gym_member ? 'disabled' : ''}
-                />
-              </div>
-              <div class="field">
-                <label class="field-label" for="ms-end-date">วันสิ้นสุดสัญญา</label>
-                <input
-                  id="ms-end-date"
-                  name="end_date"
-                  type="date"
-                  required
-                  class="input"
-                  value="${escapeHtml(state.end_date)}"
-                  ${!state.is_gym_member ? 'disabled' : ''}
-                />
-              </div>
-            </div>
-
-            <div class="field">
-              <label class="field-label" for="ms-target-cost">เป้าหมายต้นทุนต่อครั้ง (ไม่บังคับ)</label>
-              <input
-                id="ms-target-cost"
-                name="target_cost_per_visit"
-                type="number"
-                min="1"
-                step="any"
-                class="input tabular-nums"
-                placeholder="เช่น 120"
-                value="${escapeHtml(state.target_cost_per_visit)}"
-                ${!state.is_gym_member ? 'disabled' : ''}
-              />
-              <span class="field-hint tabular-nums" id="ms-live-hint">${escapeHtml(computeLiveTargetHint())}</span>
-            </div>
-
-            <div>
-              <button type="submit" class="btn btn-primary" ${state.savingMembership ? 'disabled' : ''}>
-                <span>บันทึกการตั้งค่าสมาชิก</span>
-              </button>
-            </div>
+          <form id="saved-location-add-form" class="inline-add-row">
+            <label for="new-saved-location" class="sr-only">ชื่อสถานที่นอกยิมใหม่</label>
+            <input
+              id="new-saved-location"
+              type="text"
+              maxlength="120"
+              class="input"
+              placeholder="เช่น สวนลุมพินี, สวนเบญจกิติ, Urban Playground"
+            />
+            <button type="submit" class="btn btn-secondary">+ เพิ่มสถานที่</button>
           </form>
+
+          <div class="removable-chips-wrap" id="saved-locations-list">
+            ${
+              savedNonGymLocations.length === 0
+                ? `<p class="text-xs text-muted" style="margin: 4px 0 0;">ยังไม่มีสถานที่นอกยิมที่บันทึกไว้ — พิมพ์ชื่อสถานที่ด้านบนเพื่อเพิ่ม</p>`
+                : savedNonGymLocations
+                    .map(
+                      (loc) => `
+                  <span class="chip-removable" data-venue="non_gym">
+                    ${iconSvg('icon-pin', 'icon-sm')}
+                    <span>${escapeHtml(loc)}</span>
+                    <button
+                      type="button"
+                      class="chip-remove-x"
+                      data-remove-saved-loc="${escapeHtml(loc)}"
+                      aria-label="ลบสถานที่ ${escapeHtml(loc)}"
+                    >×</button>
+                  </span>
+                `
+                    )
+                    .join('')
+            }
+          </div>
         </section>
 
-        <!-- Profile & Offline Backup / Portability -->
+        <!-- 5. Profile & Offline Backup v2 / Portability -->
         <div class="bento-2col">
           <section class="card" aria-labelledby="profile-settings-heading">
             <div class="card-header">
@@ -435,17 +935,17 @@ export function renderStatsView(container, ctx) {
           <section class="card" aria-labelledby="backup-data-heading">
             <div class="card-header">
               <div>
-                <h2 id="backup-data-heading" class="card-title">สำรอง &amp; ย้ายข้อมูลข้ามเครื่อง</h2>
-                <p class="card-subtitle">ข้อมูลเก็บในเครื่อง 100% — ส่งออกและนำเข้าไฟล์ JSON ผ่าน iCloud Drive ได้ตลอดเวลา</p>
+                <h2 id="backup-data-heading" class="card-title">สำรอง &amp; ย้ายข้อมูลข้ามเครื่อง (v2)</h2>
+                <p class="card-subtitle">ข้อมูลเก็บในเครื่อง 100% — สำรองสมาชิกทุกใบ ทางลัด สถานที่ และประวัติเช็กอินผ่านไฟล์ JSON</p>
               </div>
             </div>
 
             <div class="stack">
-              <!-- 1. Export JSON -->
+              <!-- 1. Export JSON v2 -->
               <div class="backup-section-box">
                 <div>
-                  <div style="font-weight: var(--weight-semibold); font-size: var(--text-sm);">สำรองข้อมูลลงไฟล์ (Export JSON)</div>
-                  <div class="text-xs text-muted">เซฟลง iCloud Drive เพื่อเก็บสำรองหรือย้ายข้าม iPhone / iPad / MacBook</div>
+                  <div style="font-weight: var(--weight-semibold); font-size: var(--text-sm);">สำรองข้อมูลลงไฟล์ (Export JSON v2)</div>
+                  <div class="text-xs text-muted">รวมสมาชิกทุกใบ ทางลัดเช็กอิน สถานที่ที่บันทึกไว้ และประวัติทั้งหมด เซฟลง iCloud Drive ได้ทันที</div>
                 </div>
                 <div>
                   <button type="button" class="btn btn-primary btn-sm" id="btn-export-json">
@@ -455,11 +955,11 @@ export function renderStatsView(container, ctx) {
                 </div>
               </div>
 
-              <!-- 2. Import & Merge JSON -->
+              <!-- 2. Import & Merge JSON (Supports v1 & v2) -->
               <div class="backup-section-box">
                 <div>
-                  <div style="font-weight: var(--weight-semibold); font-size: var(--text-sm);">นำเข้าและรวมข้อมูล (Import &amp; Merge JSON)</div>
-                  <div class="text-xs text-muted">เลือกไฟล์สำรอง .json จาก iCloud Drive หรือเครื่องอื่นเพื่อนำเข้าข้อมูล</div>
+                  <div style="font-weight: var(--weight-semibold); font-size: var(--text-sm);">นำเข้าและรวมข้อมูล (รองรับไฟล์สำรอง v1 &amp; v2)</div>
+                  <div class="text-xs text-muted">เลือกไฟล์สำรอง .json จาก iCloud Drive หรือเครื่องอื่นเพื่อนำเข้าหรืออัปเกรดข้อมูลอัตโนมัติ</div>
                 </div>
 
                 <div class="import-mode-group" role="radiogroup" aria-label="รูปแบบการนำเข้าไฟล์สำรอง JSON">
@@ -472,7 +972,7 @@ export function renderStatsView(container, ctx) {
                     />
                     <div>
                       <div style="font-weight: var(--weight-semibold);">รวมรายการใหม่ไม่ให้ซ้ำ (Merge — แนะนำ)</div>
-                      <div class="text-xs text-muted">เก็บประวัติเดิมทั้งหมดไว้ และเพิ่มเฉพาะรายการใหม่จากไฟล์สำรอง</div>
+                      <div class="text-xs text-muted">เก็บประวัติเดิมทั้งหมดไว้ และรวมสมาชิก ทางลัด สถานที่ และเช็กอินใหม่จากไฟล์สำรอง</div>
                     </div>
                   </label>
 
@@ -509,7 +1009,7 @@ export function renderStatsView(container, ctx) {
               <div class="row-between">
                 <div>
                   <div style="font-weight: var(--weight-semibold); font-size: var(--text-sm);">ส่งออกตาราง (Export CSV)</div>
-                  <div class="text-xs text-muted">เปิดดูใน Excel หรือ Apple Numbers รองรับภาษาไทยสมบูรณ์</div>
+                  <div class="text-xs text-muted">รวมคอลัมน์ชื่อสมาชิกยิม เปิดดูใน Excel หรือ Apple Numbers รองรับภาษาไทยสมบูรณ์</div>
                 </div>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-export-csv">
                   ${iconSvg('icon-download', 'icon-sm')}
@@ -538,81 +1038,78 @@ export function renderStatsView(container, ctx) {
     bindEvents();
   }
 
-  function syncMembershipInputs() {
-    const form = container.querySelector('#membership-form');
-    if (!form) return;
-    state.gym_name = form.querySelector('[name="gym_name"]')?.value ?? state.gym_name;
-    state.total_cost = form.querySelector('[name="total_cost"]')?.value ?? state.total_cost;
-    state.currency = form.querySelector('[name="currency"]')?.value ?? state.currency;
-    state.start_date = form.querySelector('[name="start_date"]')?.value ?? state.start_date;
-    state.end_date = form.querySelector('[name="end_date"]')?.value ?? state.end_date;
-    state.target_cost_per_visit =
-      form.querySelector('[name="target_cost_per_visit"]')?.value ?? state.target_cost_per_visit;
-  }
-
   function bindEvents() {
-    container.querySelector('#toggle-gym-member')?.addEventListener('click', () => {
-      syncMembershipInputs();
-      state.is_gym_member = !state.is_gym_member;
-      draw();
+    // Chart Member Switcher
+    container.querySelectorAll('[data-chart-member]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.selectedChartMemberId = btn.getAttribute('data-chart-member');
+        draw();
+      });
     });
 
-    const updateLiveHint = () => {
-      syncMembershipInputs();
-      const hintEl = container.querySelector('#ms-live-hint');
-      if (hintEl) hintEl.textContent = computeLiveTargetHint();
-    };
-    container.querySelector('#ms-total-cost')?.addEventListener('input', updateLiveHint);
-    container.querySelector('#ms-target-cost')?.addEventListener('input', updateLiveHint);
-    container.querySelector('#ms-currency')?.addEventListener('change', updateLiveHint);
+    // Member Status Filter
+    container.querySelectorAll('[data-member-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.memberFilter = btn.getAttribute('data-member-filter') || 'all';
+        draw();
+      });
+    });
 
-    container.querySelector('#membership-form')?.addEventListener('submit', (e) => {
+    // Add / Edit / Delete Member
+    const openNewMember = () => openMembershipModal(null);
+    container.querySelector('#btn-add-membership')?.addEventListener('click', openNewMember);
+    container.querySelector('#btn-empty-add-member')?.addEventListener('click', openNewMember);
+    container.querySelector('#btn-empty-chart-add-member')?.addEventListener('click', openNewMember);
+
+    container.querySelectorAll('[data-edit-member]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-edit-member');
+        const target = allMemberships.find((m) => m.id === id);
+        if (target) openMembershipModal(target);
+      });
+    });
+
+    container.querySelectorAll('[data-delete-member]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-delete-member');
+        const target = allMemberships.find((m) => m.id === id);
+        if (target) openDeleteMembershipModal(target);
+      });
+    });
+
+    // Non-Gym Saved Locations Manager
+    container.querySelector('#saved-location-add-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
-      syncMembershipInputs();
-
-      const totalCostNum = Number(state.total_cost);
-      const targetRaw = String(state.target_cost_per_visit || '').trim();
-      const targetNum = targetRaw ? Number(targetRaw) : null;
-
-      if (!Number.isFinite(totalCostNum) || totalCostNum < 0) {
-        showToast('ค่าสมาชิกต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป', 'error');
+      const input = container.querySelector('#new-saved-location');
+      const name = String(input?.value || '').trim();
+      if (!name) {
+        showToast('กรุณากรอกชื่อสถานที่ก่อนเพิ่ม', 'error');
         return;
       }
-      if (targetNum !== null && (!Number.isFinite(targetNum) || targetNum <= 0)) {
-        showToast('เป้าหมายต้นทุนต่อครั้งต้องมากกว่า 0', 'error');
-        return;
-      }
-      if (state.end_date < state.start_date) {
-        showToast('วันสิ้นสุดสัญญาต้องไม่ก่อนวันเริ่มสัญญา', 'error');
-        return;
-      }
-
-      state.savingMembership = true;
-      draw();
-
       try {
-        localEngine.updateMembership({
-          is_gym_member: state.is_gym_member,
-          gym_name: String(state.gym_name || 'My Gym').trim() || 'My Gym',
-          total_cost: totalCostNum,
-          currency: String(state.currency || 'THB').trim() || 'THB',
-          start_date: state.start_date,
-          end_date: state.end_date,
-          target_cost_per_visit: targetNum,
-          weekly_goal_days: membership.weekly_goal_days,
-          planned_sessions: membership.planned_sessions || [],
-          inactivity_alert_days: membership.inactivity_alert_days,
-          rest_mode_until: membership.rest_mode_until,
-        });
-        showToast('บันทึกการตั้งค่าสมาชิกยิมเรียบร้อย!', 'success');
+        localEngine.addSavedLocation(name);
+        if (input) input.value = '';
+        showToast(`บันทึกสถานที่ '${name}' เรียบร้อย!`, 'success');
         onRefresh();
       } catch (err) {
-        showToast(err?.message || 'ไม่สามารถบันทึกการตั้งค่าสมาชิกได้', 'error');
-        state.savingMembership = false;
-        draw();
+        showToast(err?.message || 'ไม่สามารถเพิ่มสถานที่ได้', 'error');
       }
     });
 
+    container.querySelectorAll('[data-remove-saved-loc]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const loc = btn.getAttribute('data-remove-saved-loc') || '';
+        try {
+          localEngine.removeSavedLocation(loc);
+          showToast(`ลบสถานที่ '${loc}' เรียบร้อย`, 'success');
+          onRefresh();
+        } catch (err) {
+          showToast(err?.message || 'ไม่สามารถลบสถานที่ได้', 'error');
+        }
+      });
+    });
+
+    // Profile Update
     container.querySelector('#profile-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
       const fd = new FormData(e.currentTarget);
@@ -639,10 +1136,11 @@ export function renderStatsView(container, ctx) {
       }
     });
 
+    // Backup Export / Import / CSV / Reset
     container.querySelector('#btn-export-json')?.addEventListener('click', () => {
       try {
         localEngine.downloadBackupJson();
-        showToast('ดาวน์โหลดไฟล์สำรอง JSON เรียบร้อย! สามารถเซฟลง iCloud Drive ได้ทันที', 'success');
+        showToast('ดาวน์โหลดไฟล์สำรอง JSON (v2) เรียบร้อย! สามารถเซฟลง iCloud Drive ได้ทันที', 'success');
       } catch (err) {
         showToast(err?.message || 'ไม่สามารถส่งออกไฟล์ JSON ได้', 'error');
       }
@@ -677,14 +1175,21 @@ export function renderStatsView(container, ctx) {
         const text = await readFileAsText(file);
         const result = localEngine.importBackupJson(text, { mode: state.importMode });
         const modeLabel = state.importMode === 'replace' ? 'แทนที่ข้อมูลทั้งหมด' : 'รวมข้อมูลสำเร็จ';
+        const parts = [`เช็กอิน ${formatNumber(result.addedCount)} รายการ`];
+        if (result.membershipsImported > 0) {
+          parts.push(`สมาชิก ${formatNumber(result.membershipsImported)} ใบ`);
+        }
+        if (result.favoritesImported > 0) {
+          parts.push(`ทางลัด ${formatNumber(result.favoritesImported)} รายการ`);
+        }
+        if (result.scheduledPlansImported > 0) {
+          parts.push(`แผนล่วงหน้า ${formatNumber(result.scheduledPlansImported)} รายการ`);
+        }
         const skipSuffix =
-          result.skippedCount > 0 ? ` (ข้ามรายการซ้ำ ${formatNumber(result.skippedCount)} รายการ)` : '';
-        const msSuffix = result.membershipUpdated ? ' • อัปเดตการตั้งค่าสมาชิกแล้ว' : '';
-        showToast(
-          `${modeLabel}: นำเข้า ${formatNumber(result.addedCount)} รายการ${skipSuffix}${msSuffix}`,
-          'success',
-          5000
-        );
+          result.skippedCount > 0
+            ? ` (ข้ามซ้ำ ${formatNumber(result.skippedCount)})`
+            : '';
+        showToast(`${modeLabel}: นำเข้า ${parts.join(', ')}${skipSuffix}`, 'success', 5500);
         onRefresh();
       } catch (err) {
         showToast(err?.message || 'ไฟล์สำรองไม่ถูกต้อง กรุณาตรวจสอบไฟล์ JSON', 'error', 5000);
@@ -711,4 +1216,8 @@ export function renderStatsView(container, ctx) {
   }
 
   draw();
+
+  if (pendingAction?.openAddMembership) {
+    openMembershipModal(null);
+  }
 }

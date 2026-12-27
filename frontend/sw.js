@@ -1,6 +1,6 @@
 /* MyGym Diary — Service Worker (App Shell Cache + Network-First API) */
 
-const CACHE_NAME = 'mygym-diary-shell-v1';
+const CACHE_NAME = 'mygym-diary-shell-v2-1';
 
 const APP_SHELL_ASSETS = [
   '/',

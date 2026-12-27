@@ -4,6 +4,7 @@
 
 export const TOKEN_STORAGE_KEY = 'mygym_token';
 export const PREFS_STORAGE_KEY = 'mygym_ui_prefs';
+export const NOTIFIED_PLANS_STORAGE_KEY = 'mygym_notified_plans_v1';
 
 export const NAV_TABS = [
   { id: 'home', label: 'หน้าหลัก', shortLabel: 'หน้าหลัก', icon: 'icon-nav-home' },
@@ -122,6 +123,8 @@ export const COMMON_TIMEZONES = [
   { value: 'UTC', label: 'UTC' },
 ];
 
+export const COMMON_CURRENCIES = ['THB', 'USD', 'SGD', 'EUR', 'GBP', 'JPY'];
+
 export const CURRENCY_SYMBOLS = {
   THB: '฿',
   USD: '$',
@@ -131,4 +134,20 @@ export const CURRENCY_SYMBOLS = {
   SGD: 'S$',
 };
 
-export const DURATION_PRESETS = [30, 45, 60, 90];
+export const DURATION_PRESETS = [
+  { minutes: 30, label: '30 นาที' },
+  { minutes: 60, label: '1 ชม.' },
+  { minutes: 120, label: '2 ชม.' },
+  { minutes: 180, label: '3 ชม.' },
+];
+
+export const REMINDER_MODES = [
+  { key: 'both', label: 'ทั้งคืนก่อนหน้าและในวันนั้น', shortLabel: 'ทั้งคืนก่อนและในวันนั้น' },
+  { key: 'night_before', label: 'คืนก่อนหน้า', shortLabel: 'คืนก่อนหน้า' },
+  { key: 'same_day', label: 'ในวันนั้น', shortLabel: 'ในวันนั้น' },
+  { key: 'none', label: 'ไม่แจ้งเตือน', shortLabel: 'ไม่เตือน' },
+];
+
+export const REMINDER_MODE_MAP = Object.fromEntries(REMINDER_MODES.map((m) => [m.key, m]));
+
+export const SAME_DAY_LEAD_PRESETS = [15, 30, 60, 120];

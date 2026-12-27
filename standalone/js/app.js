@@ -1,10 +1,15 @@
 /**
- * MyGym Diary — Standalone Offline-First SPA Entrypoint
+ * MyGym Diary — Standalone Offline-First SPA Entrypoint (v2.1)
  * Zero-Login: boots directly into #home using localEngine (localStorage).
+ * Includes Scheduled Future Workout Plans & Smart Reminder Polling (boot, visibilitychange, 30s interval).
  */
 
 import { NAV_TABS } from './constants.js';
 import { localEngine } from './local-engine.js';
+import {
+  dispatchDueBrowserNotifications,
+  evaluateScheduledPlanReminders,
+} from './notifications.js';
 import {
   escapeHtml,
   getBrandIconSrc,
@@ -22,9 +27,13 @@ const VALID_TABS = new Set(NAV_TABS.map((t) => t.id));
 const appState = {
   profile: null,
   membership: null,
+  memberships: [],
   summary: null,
   checkins: [],
+  scheduledPlans: [],
+  reminders: null,
   activeTab: getTabFromHash(),
+  pendingAction: null,
 };
 
 function getTabFromHash() {
@@ -32,9 +41,42 @@ function getTabFromHash() {
   return VALID_TABS.has(hash) ? hash : 'home';
 }
 
-function setTab(tabId) {
+function getReminderSignature(rem) {
+  if (!rem) return '';
+  const due = (rem.dueAndOverduePlans || []).map((p) => `${p.id}:${p.urgency}`).join(',');
+  const nb = (rem.nightBeforePlans || []).map((p) => p.id).join(',');
+  const sd = (rem.sameDayAlertPlans || []).map((p) => `${p.id}:${p.minutes_until <= 0 ? 1 : 0}`).join(',');
+  return `${rem.today}|${due}|${nb}|${sd}`;
+}
+
+function isUserActivelyEditing() {
+  const modalRoot = document.getElementById('modal-root');
+  if (modalRoot && modalRoot.children.length > 0) return true;
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function evaluateAndDispatchReminders({ allowRerender = false } = {}) {
+  const prevSig = getReminderSignature(appState.reminders);
+  const nextRem = evaluateScheduledPlanReminders(
+    appState.scheduledPlans,
+    appState.membership,
+    appState.profile?.timezone
+  );
+  appState.reminders = nextRem;
+  dispatchDueBrowserNotifications(nextRem);
+
+  if (allowRerender && getReminderSignature(nextRem) !== prevSig && !isUserActivelyEditing()) {
+    renderApp();
+  }
+}
+
+function setTab(tabId, action = null) {
   if (!VALID_TABS.has(tabId)) return;
   appState.activeTab = tabId;
+  appState.pendingAction = action;
   if (window.location.hash !== `#${tabId}`) {
     try {
       history.replaceState(null, '', `#${tabId}`);
@@ -50,8 +92,11 @@ function refreshData() {
   try {
     appState.profile = localEngine.getProfile();
     appState.membership = localEngine.getMembership();
+    appState.memberships = localEngine.listMemberships();
     appState.checkins = localEngine.listCheckins();
+    appState.scheduledPlans = localEngine.listScheduledPlans();
     appState.summary = localEngine.getAnalyticsSummary();
+    evaluateAndDispatchReminders({ allowRerender: false });
   } catch (err) {
     showToast(err?.message || 'ไม่สามารถโหลดข้อมูลจากเครื่องได้', 'error');
   }
@@ -165,14 +210,21 @@ function renderApp() {
   const mainEl = root.querySelector('#main-view');
   if (!mainEl) return;
 
+  const pendingAction = appState.pendingAction;
+  appState.pendingAction = null;
+
   const viewCtx = {
     profile: appState.profile,
     membership: appState.membership,
+    memberships: appState.memberships,
     summary: appState.summary,
     checkins: appState.checkins,
+    scheduledPlans: appState.scheduledPlans,
+    reminders: appState.reminders,
+    pendingAction,
     getActiveTab: () => appState.activeTab,
     onRefresh: () => refreshData(),
-    onNavigate: (tab) => setTab(tab),
+    onNavigate: (tab, action = null) => setTab(tab, action),
   };
 
   if (appState.activeTab === 'home') {
@@ -210,6 +262,19 @@ function bootstrap() {
       renderApp();
     }
   });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      appState.scheduledPlans = localEngine.listScheduledPlans();
+      evaluateAndDispatchReminders({ allowRerender: true });
+    }
+  });
+
+  setInterval(() => {
+    if (!document.hidden) {
+      evaluateAndDispatchReminders({ allowRerender: true });
+    }
+  }, 30000);
 
   refreshData();
 }

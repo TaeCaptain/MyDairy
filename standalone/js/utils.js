@@ -75,6 +75,15 @@ export function formatNumber(value, decimals = 0) {
   });
 }
 
+export function formatDurationShort(minutes) {
+  const num = Number(minutes);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  if (num % 60 === 0) {
+    return `${num / 60} ชม.`;
+  }
+  return `${Math.round(num)} นาที`;
+}
+
 /**
  * Strict YYYY-MM-DD calendar date validation (rejects e.g. 2026-02-30).
  */
@@ -128,6 +137,37 @@ export function getTodayISO(timezone) {
     }
   }
   return toISODate(new Date());
+}
+
+export function getCurrentTimeHHMM(timezone) {
+  const now = new Date();
+  if (timezone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: timezone,
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(now);
+      const hourPart = parts.find((p) => p.type === 'hour')?.value;
+      const minPart = parts.find((p) => p.type === 'minute')?.value;
+      if (hourPart && minPart) {
+        const hh = hourPart === '24' ? '00' : hourPart.padStart(2, '0');
+        return `${hh}:${minPart.padStart(2, '0')}`;
+      }
+    } catch {
+      // Fallback to browser local time
+    }
+  }
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+export function hhmmToMinutes(hhmm) {
+  if (typeof hhmm !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(hhmm)) {
+    return null;
+  }
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
 }
 
 export function addDaysISO(isoDate, deltaDays) {

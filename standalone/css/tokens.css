@@ -236,6 +236,22 @@
   --duration-fast: 140ms;
   --duration-base: 220ms;
   --duration-slow: 360ms;
+
+  /* ------------------------------------------------------------------------
+     11. v2 Feature Tokens (Favorites Bolt, Member Switcher & Archive States)
+     ------------------------------------------------------------------------ */
+  --fav-star-fg: #B45309;               /* WCAG AA on #FFFBEB (5.0:1) */
+  --fav-bolt-bg: #FFFBEB;               /* Amber 50 */
+  --fav-bolt-bg-hover: #FEF3C7;         /* Amber 100 */
+  --fav-bolt-fg: #B45309;               /* Amber 700 */
+  --fav-bolt-border: #FDE68A;           /* Amber 200 */
+
+  --archive-bg: #F1F5F9;                /* Slate 100 */
+  --archive-fg: #475569;                /* Slate 600 (7.5:1) */
+  --archive-border: #CBD5E1;            /* Slate 300 */
+
+  --prefill-flash-gym: rgba(13, 148, 136, 0.16);
+  --prefill-flash-nongym: rgba(37, 99, 235, 0.14);
 }
 
 @media (min-width: 768px) {

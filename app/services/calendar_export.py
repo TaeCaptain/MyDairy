@@ -8,9 +8,11 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
-from app.models import CheckIn, MembershipPlan, User
+from app.models import CheckIn, MembershipPlan, ScheduledPlan, User
 from app.schemas import (
     CATEGORY_LABELS,
+    THAI_CATEGORY_LABELS,
+    THAI_VENUE_LABELS,
     VENUE_LABELS,
     GoogleCalendarLinkItem,
     get_user_zoneinfo,
@@ -94,8 +96,137 @@ def _session_title_and_location(
     return title, location, details
 
 
-def build_ics_calendar(user: User, plan: MembershipPlan, as_of_date: date | None = None) -> str:
-    """Generate a valid RFC 5545 .ics calendar for the user's weekly planned sessions."""
+def build_scheduled_plan_vevent(
+    plan: ScheduledPlan,
+    timezone: str,
+    night_before_time: str = "20:00",
+    same_day_lead_minutes: int = 60,
+    *,
+    dtstamp: str | None = None,
+) -> str:
+    """Generate a single-date RFC 5545 VEVENT (folded) with exact VALARMs for a ScheduledPlan."""
+    tz = get_user_zoneinfo(timezone)
+    tz_name = str(tz)
+    stamp = dtstamp or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+    hour_str, minute_str = (plan.plan_time or "18:00").split(":")
+    start_dt = datetime.combine(plan.plan_date, time(int(hour_str), int(minute_str)))
+    duration = plan.duration_minutes if plan.duration_minutes is not None else 60
+    end_dt = start_dt + timedelta(minutes=duration)
+
+    venue_label = THAI_VENUE_LABELS.get(plan.venue_type, plan.venue_type)
+    cat_label = THAI_CATEGORY_LABELS.get(plan.category, plan.category)
+    summary = f"[{venue_label}] {cat_label}"
+    if plan.location_name:
+        summary = f"{summary} - {plan.location_name}"
+
+    location = plan.location_name or (plan.membership_name if plan.venue_type == "gym" else None)
+
+    details_parts = [f"สถานที่: {venue_label}", f"ประเภท: {cat_label}"]
+    if plan.membership_name:
+        details_parts.append(f"สมาชิก: {plan.membership_name}")
+    if plan.workout_tags:
+        details_parts.append(f"แท็ก: {', '.join(plan.workout_tags)}")
+    if plan.note:
+        details_parts.append(f"โน้ต: {plan.note}")
+    details = "\n".join(details_parts)
+
+    uid = f"{plan.user_id}-scheduled-{plan.id}@mygymdiary.local"
+    lines: list[str] = [
+        "BEGIN:VEVENT",
+        f"UID:{escape_ics_text(uid)}",
+        f"DTSTAMP:{stamp}",
+        f"DTSTART;TZID={escape_ics_text(tz_name)}:{start_dt.strftime('%Y%m%dT%H%M%S')}",
+        f"DTEND;TZID={escape_ics_text(tz_name)}:{end_dt.strftime('%Y%m%dT%H%M%S')}",
+        f"SUMMARY:{escape_ics_text(summary)}",
+        f"DESCRIPTION:{escape_ics_text(details)}",
+    ]
+    if location:
+        lines.append(f"LOCATION:{escape_ics_text(str(location))}")
+
+    if plan.reminder_mode in {"same_day", "both"}:
+        lead_mins = max(0, int(same_day_lead_minutes))
+        alarm_desc = (
+            f"เตือนก่อนออกกำลังกาย {lead_mins} นาที: {summary}"
+            if lead_mins > 0
+            else f"ได้เวลาออกกำลังกายแล้ว: {summary}"
+        )
+        lines.extend(
+            [
+                "BEGIN:VALARM",
+                f"TRIGGER:-PT{lead_mins}M",
+                "ACTION:DISPLAY",
+                f"DESCRIPTION:{escape_ics_text(alarm_desc)}",
+                "END:VALARM",
+            ]
+        )
+
+    if plan.reminder_mode in {"night_before", "both"}:
+        nb_hour_str, nb_minute_str = (night_before_time or "20:00").split(":")
+        night_before_dt = datetime.combine(
+            plan.plan_date - timedelta(days=1),
+            time(int(nb_hour_str), int(nb_minute_str)),
+        )
+        diff_minutes = max(0, int((start_dt - night_before_dt).total_seconds() // 60))
+        nb_desc = f"เตือนล่วงหน้า (พรุ่งนี้ {plan.plan_time} น.): {summary}"
+        lines.extend(
+            [
+                "BEGIN:VALARM",
+                f"TRIGGER:-PT{diff_minutes}M",
+                "ACTION:DISPLAY",
+                f"DESCRIPTION:{escape_ics_text(nb_desc)}",
+                "END:VALARM",
+            ]
+        )
+
+    lines.append("END:VEVENT")
+    return "\r\n".join(fold_ics_line(line) for line in lines)
+
+
+def build_scheduled_plan_ics(
+    user: User,
+    membership_plan: MembershipPlan,
+    scheduled_plan: ScheduledPlan,
+) -> str:
+    """Generate a single-event RFC 5545 .ics calendar for a ScheduledPlan."""
+    tz = get_user_zoneinfo(user.timezone)
+    tz_name = str(tz)
+    dtstamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+    header_lines: list[str] = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//MyGym Diary//Workout Planner 2.1//EN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        f"X-WR-CALNAME:{escape_ics_text(f'MyGym Diary - {membership_plan.gym_name}')}",
+        f"X-WR-TIMEZONE:{escape_ics_text(tz_name)}",
+    ]
+    blocks = [fold_ics_line(line) for line in header_lines]
+    blocks.append(
+        build_scheduled_plan_vevent(
+            plan=scheduled_plan,
+            timezone=tz_name,
+            night_before_time=membership_plan.reminder_night_before_time or "20:00",
+            same_day_lead_minutes=(
+                membership_plan.reminder_same_day_lead_minutes
+                if membership_plan.reminder_same_day_lead_minutes is not None
+                else 60
+            ),
+            dtstamp=dtstamp,
+        )
+    )
+    blocks.append("END:VCALENDAR")
+    return "\r\n".join(blocks) + "\r\n"
+
+
+def build_ics_calendar(
+    user: User,
+    plan: MembershipPlan,
+    as_of_date: date | None = None,
+    scheduled_plans: list[ScheduledPlan] | None = None,
+) -> str:
+    """Generate a valid RFC 5545 .ics calendar for recurring sessions and scheduled plans."""
     tz = get_user_zoneinfo(user.timezone)
     tz_name = str(tz)
     today = as_of_date or datetime.now(tz).date()
@@ -147,9 +278,27 @@ def build_ics_calendar(user: User, plan: MembershipPlan, as_of_date: date | None
             ]
         )
 
-    lines.append("END:VCALENDAR")
-    folded = [fold_ics_line(line) for line in lines]
-    return "\r\n".join(folded) + "\r\n"
+    blocks = [fold_ics_line(line) for line in lines]
+
+    night_before_time = plan.reminder_night_before_time or "20:00"
+    same_day_lead_minutes = (
+        plan.reminder_same_day_lead_minutes
+        if plan.reminder_same_day_lead_minutes is not None
+        else 60
+    )
+    for scheduled in scheduled_plans or []:
+        blocks.append(
+            build_scheduled_plan_vevent(
+                plan=scheduled,
+                timezone=tz_name,
+                night_before_time=night_before_time,
+                same_day_lead_minutes=same_day_lead_minutes,
+                dtstamp=dtstamp,
+            )
+        )
+
+    blocks.append("END:VCALENDAR")
+    return "\r\n".join(blocks) + "\r\n"
 
 
 def build_google_calendar_links(
@@ -220,6 +369,7 @@ def build_checkins_csv(checkins: list[CheckIn]) -> bytes:
             "id",
             "checkin_date",
             "venue_type",
+            "membership_name",
             "category",
             "location_name",
             "workout_tags",
@@ -236,6 +386,7 @@ def build_checkins_csv(checkins: list[CheckIn]) -> bytes:
                 item.id,
                 item.checkin_date.isoformat(),
                 item.venue_type,
+                _sanitize_csv_cell(item.membership_name),
                 item.category,
                 _sanitize_csv_cell(item.location_name),
                 _sanitize_csv_cell(tags_joined),

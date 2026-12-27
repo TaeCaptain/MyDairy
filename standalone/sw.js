@@ -1,6 +1,6 @@
 /* MyGym Diary Standalone — Pure Offline-First Service Worker (Zero Server / Zero API) */
 
-const CACHE_NAME = 'mygym-diary-standalone-v1';
+const CACHE_NAME = 'mygym-diary-standalone-v2-1';
 
 const APP_SHELL_RELATIVE = [
   './',

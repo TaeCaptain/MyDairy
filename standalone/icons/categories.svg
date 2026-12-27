@@ -129,4 +129,23 @@
     <path d="m16 17 5-5-5-5"/>
     <path d="M21 12H9"/>
   </symbol>
+
+  <!-- v2 Utility Icons -->
+  <symbol id="icon-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m12 3.2 2.75 5.57 6.15.9-4.45 4.34 1.05 6.12L12 17.24l-5.5 2.89 1.05-6.12L3.1 9.67l6.15-.9L12 3.2Z"/>
+  </symbol>
+
+  <symbol id="icon-bolt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M13 2.5 4.5 13.5h6.5L10 21.5l9.5-11h-6.5l0-8Z"/>
+  </symbol>
+
+  <symbol id="icon-pin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 21s-6.5-5.2-6.5-11a6.5 6.5 0 1 1 13 0c0 5.8-6.5 11-6.5 11Z"/>
+    <circle cx="12" cy="10" r="2.25"/>
+  </symbol>
+
+  <symbol id="icon-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 5v14"/>
+    <path d="M5 12h14"/>
+  </symbol>
 </svg>

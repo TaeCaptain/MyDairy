@@ -19,7 +19,17 @@ from sqlalchemy import Engine
 
 from app.config import get_settings
 from app.database import engine, init_db
-from app.routers import analytics, auth, calendar, checkins, export, health, membership
+from app.routers import (
+    analytics,
+    auth,
+    calendar,
+    checkins,
+    export,
+    health,
+    membership,
+    memberships,
+    plans,
+)
 
 CONTENT_SECURITY_POLICY = (
     "default-src 'self'; "
@@ -62,8 +72,8 @@ def create_app(db_engine: Engine | None = None) -> FastAPI:
 
     application = FastAPI(
         title=settings.APP_NAME,
-        version="1.0.0",
-        description="Dual-venue gym membership ROI & workout consistency tracker API",
+        version="2.1.0",
+        description="Dual-venue multi-membership gym ROI, scheduled workout plans & consistency tracker API",
         docs_url=None if is_prod else "/docs",
         redoc_url=None if is_prod else "/redoc",
         openapi_url=None if is_prod else "/openapi.json",
@@ -109,7 +119,9 @@ def create_app(db_engine: Engine | None = None) -> FastAPI:
     application.include_router(health.router)
     application.include_router(auth.router)
     application.include_router(membership.router)
+    application.include_router(memberships.router)
     application.include_router(checkins.router)
+    application.include_router(plans.router)
     application.include_router(analytics.router)
     application.include_router(calendar.router)
     application.include_router(export.router)

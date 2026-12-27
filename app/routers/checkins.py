@@ -9,20 +9,40 @@ from datetime import date
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 from app.deps import get_current_user
-from app.models import CheckIn, User
+from app.models import CheckIn, GymMembership, User
 from app.schemas import CheckInCreate, CheckInOut, CheckInUpdate, VenueType, WorkoutCategory
-from app.services.membership import get_user_local_today
+from app.services.membership import get_primary_active_membership, get_user_local_today
 
 router = APIRouter(prefix="/api/v1/checkins", tags=["checkins"])
+
+
+def _get_owned_membership_or_404(
+    db: Session,
+    user_id: str,
+    membership_id: str,
+) -> GymMembership:
+    membership = db.scalar(
+        select(GymMembership).where(
+            GymMembership.id == membership_id,
+            GymMembership.user_id == user_id,
+        )
+    )
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Membership not found.",
+        )
+    return membership
 
 
 @router.get("", response_model=list[CheckInOut])
 def list_checkins(
     venue_type: VenueType | None = Query(default=None),
+    membership_id: str | None = Query(default=None),
     category: WorkoutCategory | None = Query(default=None),
     month: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
     from_date: date | None = Query(default=None),
@@ -30,17 +50,23 @@ def list_checkins(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[CheckInOut]:
-    """List the authenticated user's check-ins with optional venue, category, and date filters."""
+    """List the authenticated user's check-ins with optional venue, membership, category, and date filters."""
     if from_date and to_date and to_date < from_date:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="to_date must be greater than or equal to from_date.",
         )
 
-    stmt = select(CheckIn).where(CheckIn.user_id == current_user.id)
+    stmt = (
+        select(CheckIn)
+        .options(joinedload(CheckIn.membership))
+        .where(CheckIn.user_id == current_user.id)
+    )
 
     if venue_type is not None:
         stmt = stmt.where(CheckIn.venue_type == venue_type)
+    if membership_id is not None:
+        stmt = stmt.where(CheckIn.membership_id == membership_id)
     if category is not None:
         stmt = stmt.where(CheckIn.category == category)
     if month is not None:
@@ -72,7 +98,9 @@ def create_checkin(
     client_uuid = payload.client_uuid or str(uuid.uuid4())
 
     existing = db.scalar(
-        select(CheckIn).where(
+        select(CheckIn)
+        .options(joinedload(CheckIn.membership))
+        .where(
             CheckIn.user_id == current_user.id,
             CheckIn.client_uuid == client_uuid,
         )
@@ -81,9 +109,19 @@ def create_checkin(
         response.status_code = status.HTTP_200_OK
         return CheckInOut.model_validate(existing)
 
+    resolved_membership: GymMembership | None = None
+    if payload.venue_type == "gym":
+        if payload.membership_id is not None:
+            resolved_membership = _get_owned_membership_or_404(
+                db, current_user.id, payload.membership_id
+            )
+        else:
+            resolved_membership = get_primary_active_membership(db, current_user)
+
     checkin_date = payload.checkin_date or get_user_local_today(current_user)
     record = CheckIn(
         user_id=current_user.id,
+        membership_id=resolved_membership.id if resolved_membership is not None else None,
         client_uuid=client_uuid,
         checkin_date=checkin_date,
         venue_type=payload.venue_type,
@@ -93,16 +131,21 @@ def create_checkin(
         duration_minutes=payload.duration_minutes,
         note=payload.note,
     )
+    record.membership = resolved_membership
     db.add(record)
     try:
         db.commit()
         db.refresh(record)
+        if record.membership_id is not None:
+            db.refresh(record, attribute_names=["membership"])
         response.status_code = status.HTTP_201_CREATED
         return CheckInOut.model_validate(record)
     except IntegrityError:
         db.rollback()
         existing = db.scalar(
-            select(CheckIn).where(
+            select(CheckIn)
+            .options(joinedload(CheckIn.membership))
+            .where(
                 CheckIn.user_id == current_user.id,
                 CheckIn.client_uuid == client_uuid,
             )
@@ -122,7 +165,9 @@ def update_checkin(
 ) -> CheckInOut:
     """Update an existing check-in owned by the authenticated user."""
     record = db.scalar(
-        select(CheckIn).where(
+        select(CheckIn)
+        .options(joinedload(CheckIn.membership))
+        .where(
             CheckIn.id == checkin_id,
             CheckIn.user_id == current_user.id,
         )
@@ -135,6 +180,8 @@ def update_checkin(
 
     non_nullable_fields = {"checkin_date", "venue_type", "category", "workout_tags"}
     for field_name in payload.model_fields_set:
+        if field_name == "membership_id":
+            continue
         value = getattr(payload, field_name)
         if field_name in non_nullable_fields and value is None:
             raise HTTPException(
@@ -143,9 +190,28 @@ def update_checkin(
             )
         setattr(record, field_name, value)
 
+    # Enforce venue_type <-> membership_id invariants and strict ownership
+    if record.venue_type == "non_gym":
+        record.membership_id = None
+        record.membership = None
+    else:
+        if "membership_id" in payload.model_fields_set:
+            if payload.membership_id is not None:
+                owned = _get_owned_membership_or_404(db, current_user.id, payload.membership_id)
+                record.membership_id = owned.id
+                record.membership = owned
+            else:
+                record.membership_id = None
+                record.membership = None
+        elif record.membership_id is None and "venue_type" in payload.model_fields_set:
+            primary = get_primary_active_membership(db, current_user)
+            record.membership_id = primary.id if primary is not None else None
+            record.membership = primary
+
     db.add(record)
     db.commit()
     db.refresh(record)
+    db.refresh(record, attribute_names=["membership"])
     return CheckInOut.model_validate(record)
 
 

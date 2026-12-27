@@ -138,10 +138,45 @@ export const api = {
     },
   },
 
+  memberships: {
+    list() {
+      return request('/api/v1/memberships');
+    },
+    create(payload) {
+      return request('/api/v1/memberships', { method: 'POST', body: payload });
+    },
+    update(id, payload) {
+      return request(`/api/v1/memberships/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: payload,
+      });
+    },
+    remove(id) {
+      return request(`/api/v1/memberships/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+  },
+
+  listMemberships() {
+    return request('/api/v1/memberships');
+  },
+  createMembership(payload) {
+    return request('/api/v1/memberships', { method: 'POST', body: payload });
+  },
+  updateMembershipItem(id, payload) {
+    return request(`/api/v1/memberships/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: payload,
+    });
+  },
+  deleteMembershipItem(id) {
+    return request(`/api/v1/memberships/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
   checkins: {
     list(params = {}) {
       const qs = new URLSearchParams();
       if (params.venue_type) qs.set('venue_type', params.venue_type);
+      if (params.membership_id) qs.set('membership_id', params.membership_id);
       if (params.category) qs.set('category', params.category);
       if (params.month) qs.set('month', params.month);
       if (params.from_date) qs.set('from_date', params.from_date);
@@ -163,6 +198,40 @@ export const api = {
     },
   },
 
+  listCheckins(params = {}) {
+    return api.checkins.list(params);
+  },
+
+  plans: {
+    list(params = {}) {
+      const qs = new URLSearchParams();
+      if (params.status) qs.set('status', params.status);
+      if (params.month) qs.set('month', params.month);
+      if (params.from_date) qs.set('from_date', params.from_date);
+      if (params.to_date) qs.set('to_date', params.to_date);
+      const query = qs.toString();
+      return request(`/api/v1/plans${query ? `?${query}` : ''}`);
+    },
+    create(payload) {
+      return request('/api/v1/plans', { method: 'POST', body: payload });
+    },
+    update(planId, payload) {
+      return request(`/api/v1/plans/${encodeURIComponent(planId)}`, {
+        method: 'PATCH',
+        body: payload,
+      });
+    },
+    checkin(planId, payload) {
+      return request(`/api/v1/plans/${encodeURIComponent(planId)}/checkin`, {
+        method: 'POST',
+        body: payload !== undefined ? payload : {},
+      });
+    },
+    remove(planId) {
+      return request(`/api/v1/plans/${encodeURIComponent(planId)}`, { method: 'DELETE' });
+    },
+  },
+
   analytics: {
     summary() {
       return request('/api/v1/analytics/summary');
@@ -173,6 +242,12 @@ export const api = {
     async downloadIcs() {
       const blob = await request('/api/v1/calendar/plan.ics', { responseType: 'blob' });
       downloadBlob(blob, 'mygym-diary-plan.ics');
+    },
+    async downloadScheduledPlanIcs(planId, filename) {
+      const blob = await request(`/api/v1/calendar/scheduled/${encodeURIComponent(planId)}.ics`, {
+        responseType: 'blob',
+      });
+      downloadBlob(blob, filename || `mygym-plan-${planId}.ics`);
     },
     googleLinks() {
       return request('/api/v1/calendar/google-links');
@@ -190,3 +265,9 @@ export const api = {
     },
   },
 };
+
+export const listMemberships = () => api.listMemberships();
+export const createMembership = (payload) => api.createMembership(payload);
+export const updateMembershipItem = (id, payload) => api.updateMembershipItem(id, payload);
+export const deleteMembershipItem = (id) => api.deleteMembershipItem(id);
+export const listCheckins = (params) => api.listCheckins(params);

@@ -6,6 +6,7 @@ import calendar
 import math
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -17,13 +18,14 @@ from app.schemas import (
     CategoryBreakdownItem,
     HeatmapDayItem,
     MembershipROISummary,
+    MembershipRoiOut,
     MonthlyTrendItem,
     OverallStatsSummary,
     SmartAlertItem,
     WorkoutCategory,
     get_user_zoneinfo,
 )
-from app.services.membership import get_or_create_membership
+from app.services.membership import ensure_initial_membership, get_or_create_membership
 
 THAI_CATEGORY_LABELS: dict[str, str] = {
     "weight_training": "เวทเทรนนิ่ง",
@@ -120,11 +122,98 @@ def _compute_weekly_streak(
     return streak
 
 
+def _compute_roi_metrics(
+    *,
+    raw_total_cost: float,
+    start_date: date,
+    end_date: date,
+    target_cost_per_visit: float | None,
+    period_checkins: list[CheckIn],
+    today: date,
+) -> dict[str, Any]:
+    """Compute core ROI metrics for a single membership period."""
+    gym_visits_in_period = len(period_checkins)
+    total_cost = round(float(raw_total_cost), 2)
+
+    current_cost_per_visit: float | None = (
+        round(total_cost / gym_visits_in_period, 2) if gym_visits_in_period > 0 else None
+    )
+    next_visit_cost_per_visit: float = (
+        round(total_cost / (gym_visits_in_period + 1), 2) if total_cost > 0 else 0.0
+    )
+    savings_on_next_visit: float | None = (
+        round(current_cost_per_visit - next_visit_cost_per_visit, 2)
+        if current_cost_per_visit is not None
+        else None
+    )
+
+    target_visits_needed: int | None = None
+    if target_cost_per_visit is not None and target_cost_per_visit > 0 and total_cost > 0:
+        target_visits_needed = math.ceil(total_cost / target_cost_per_visit)
+
+    visits_remaining_to_target: int | None = (
+        max(0, target_visits_needed - gym_visits_in_period)
+        if target_visits_needed is not None
+        else None
+    )
+
+    days_total = max(1, (end_date - start_date).days + 1)
+    if today < start_date:
+        days_elapsed = 0
+    elif today > end_date:
+        days_elapsed = days_total
+    else:
+        days_elapsed = (today - start_date).days + 1
+    days_remaining = max(0, days_total - days_elapsed)
+
+    time_progress_pct = round((days_elapsed / days_total) * 100.0, 1)
+    visit_progress_pct: float | None = (
+        round((gym_visits_in_period / target_visits_needed) * 100.0, 1)
+        if target_visits_needed and target_visits_needed > 0
+        else None
+    )
+
+    projected_annual_visits: float | None = None
+    projected_cost_per_visit: float | None = None
+    if days_elapsed >= 1 and gym_visits_in_period >= 1:
+        projected_annual_visits = round((gym_visits_in_period / days_elapsed) * days_total, 1)
+        if projected_annual_visits > 0:
+            projected_cost_per_visit = round(total_cost / projected_annual_visits, 2)
+
+    required_weekly_gym_pace: float | None = None
+    if visits_remaining_to_target is not None:
+        if visits_remaining_to_target == 0:
+            required_weekly_gym_pace = 0.0
+        elif days_remaining > 0:
+            remaining_weeks = max(days_remaining / 7.0, 1.0)
+            required_weekly_gym_pace = round(visits_remaining_to_target / remaining_weeks, 2)
+
+    return {
+        "total_cost": total_cost,
+        "gym_visits_in_period": gym_visits_in_period,
+        "current_cost_per_visit": current_cost_per_visit,
+        "next_visit_cost_per_visit": next_visit_cost_per_visit,
+        "savings_on_next_visit": savings_on_next_visit,
+        "target_visits_needed": target_visits_needed,
+        "visits_remaining_to_target": visits_remaining_to_target,
+        "days_total": days_total,
+        "days_elapsed": days_elapsed,
+        "days_remaining": days_remaining,
+        "time_progress_pct": time_progress_pct,
+        "visit_progress_pct": visit_progress_pct,
+        "projected_annual_visits": projected_annual_visits,
+        "projected_cost_per_visit": projected_cost_per_visit,
+        "required_weekly_gym_pace": required_weekly_gym_pace,
+    }
+
+
 def _build_smart_alerts(
     plan: MembershipPlan,
     today: date,
     today_checkins: list[CheckIn],
     roi: MembershipROISummary,
+    memberships_roi: list[MembershipRoiOut],
+    primary_membership_id: str | None,
     overall: OverallStatsSummary,
 ) -> list[SmartAlertItem]:
     alerts: list[SmartAlertItem] = []
@@ -202,7 +291,7 @@ def _build_smart_alerts(
             )
         )
 
-    # 4. ROI target reached celebration
+    # 4. ROI target reached celebration (primary membership + any secondary active memberships)
     if (
         roi.is_gym_member
         and roi.target_cost_per_visit is not None
@@ -223,6 +312,29 @@ def _build_smart_alerts(
                 ),
             )
         )
+
+    for m_roi in memberships_roi:
+        if m_roi.membership_id == primary_membership_id or not m_roi.is_active:
+            continue
+        if (
+            m_roi.target_cost_per_visit is not None
+            and m_roi.current_cost_per_visit is not None
+            and m_roi.current_cost_per_visit <= m_roi.target_cost_per_visit
+        ):
+            alerts.append(
+                SmartAlertItem(
+                    id=f"roi-target-reached-{m_roi.membership_id}",
+                    type="roi_milestone",
+                    severity="success",
+                    title=f"คุ้มค่าตามเป้าหมาย {m_roi.name} แล้ว!",
+                    message=(
+                        f"สมาชิก {m_roi.name} ของคุณเฉลี่ยเหลือ "
+                        f"{m_roi.current_cost_per_visit:,.2f} {m_roi.currency}/ครั้ง "
+                        f"(เป้าหมาย {m_roi.target_cost_per_visit:,.2f} {m_roi.currency}) "
+                        f"จากการใช้งานทั้งหมด {m_roi.gym_visits_in_period} ครั้ง"
+                    ),
+                )
+            )
 
     # 5. Weekly goal met celebration
     if overall.weekly_goal_met:
@@ -248,8 +360,9 @@ def compute_analytics_summary(
     user: User,
     as_of_date: date | None = None,
 ) -> AnalyticsSummary:
-    """Compute full ROI, consistency, category, trend, heatmap, and smart alert analytics."""
-    plan = get_or_create_membership(db, user)
+    """Compute full multi-membership ROI, consistency, category, trend, heatmap, and smart alert analytics."""
+    plan = get_or_create_membership(db, user, auto_migrate_memberships=True)
+    memberships = ensure_initial_membership(db, user, plan)
     tz = get_user_zoneinfo(user.timezone)
     today = as_of_date or datetime.now(tz).date()
 
@@ -261,91 +374,125 @@ def compute_analytics_summary(
         ).all()
     )
 
-    # --- Membership ROI (strictly counts ONLY venue_type == "gym" within [start_date, end_date]) ---
-    gym_period_checkins = [
-        c
-        for c in checkins
-        if c.venue_type == "gym" and plan.start_date <= c.checkin_date <= plan.end_date
-    ]
-    gym_visits_in_period = len(gym_period_checkins)
-    total_cost = round(float(plan.total_cost), 2)
+    # --- Per-Membership ROI (strictly venue_type == "gym" AND membership_id == m.id AND within [start, end]) ---
+    memberships_roi: list[MembershipRoiOut] = []
+    period_checkins_by_membership: dict[str, list[CheckIn]] = {}
 
-    current_cost_per_visit: float | None = (
-        round(total_cost / gym_visits_in_period, 2) if gym_visits_in_period > 0 else None
-    )
-    next_visit_cost_per_visit: float = (
-        round(total_cost / (gym_visits_in_period + 1), 2) if total_cost > 0 else 0.0
-    )
-    savings_on_next_visit: float | None = (
-        round(current_cost_per_visit - next_visit_cost_per_visit, 2)
-        if current_cost_per_visit is not None
-        else None
-    )
+    for m in memberships:
+        m_all_checkins = [
+            c for c in checkins if c.venue_type == "gym" and c.membership_id == m.id
+        ]
+        m_period_checkins = [
+            c for c in m_all_checkins if m.start_date <= c.checkin_date <= m.end_date
+        ]
+        period_checkins_by_membership[m.id] = m_period_checkins
 
-    target_visits_needed: int | None = None
-    if plan.target_cost_per_visit is not None and plan.target_cost_per_visit > 0 and total_cost > 0:
-        target_visits_needed = math.ceil(total_cost / plan.target_cost_per_visit)
+        metrics = _compute_roi_metrics(
+            raw_total_cost=m.total_cost,
+            start_date=m.start_date,
+            end_date=m.end_date,
+            target_cost_per_visit=m.target_cost_per_visit,
+            period_checkins=m_period_checkins,
+            today=today,
+        )
 
-    visits_remaining_to_target: int | None = (
-        max(0, target_visits_needed - gym_visits_in_period)
-        if target_visits_needed is not None
-        else None
-    )
+        m_month_gym: dict[str, int] = defaultdict(int)
+        for c in m_all_checkins:
+            ym = f"{c.checkin_date.year:04d}-{c.checkin_date.month:02d}"
+            m_month_gym[ym] += 1
 
-    days_total = max(1, (plan.end_date - plan.start_date).days + 1)
-    if today < plan.start_date:
-        days_elapsed = 0
-    elif today > plan.end_date:
-        days_elapsed = days_total
+        m_monthly_trend: list[MonthlyTrendItem] = []
+        m_total_cost = metrics["total_cost"]
+        for offset in range(-11, 1):
+            y, mo = _shift_month(today.year, today.month, offset)
+            ym = f"{y:04d}-{mo:02d}"
+            m_end = _month_end_date(y, mo)
+            g_cnt = m_month_gym.get(ym, 0)
+            cum_gym = sum(1 for c in m_period_checkins if c.checkin_date <= m_end)
+            cum_cpv = round(m_total_cost / cum_gym, 2) if cum_gym > 0 else None
+            m_monthly_trend.append(
+                MonthlyTrendItem(
+                    month=ym,
+                    total_count=g_cnt,
+                    gym_count=g_cnt,
+                    non_gym_count=0,
+                    cumulative_gym_visits=cum_gym,
+                    cumulative_cost_per_visit=cum_cpv,
+                )
+            )
+
+        memberships_roi.append(
+            MembershipRoiOut(
+                membership_id=m.id,
+                name=m.name,
+                is_active=m.is_active,
+                locations=list(m.locations or []),
+                default_category=m.default_category,  # type: ignore[arg-type]
+                currency=m.currency,
+                start_date=m.start_date,
+                end_date=m.end_date,
+                target_cost_per_visit=m.target_cost_per_visit,
+                monthly_trend=m_monthly_trend,
+                **metrics,
+            )
+        )
+
+    # --- Primary Membership ROI (legacy top-level field pointing to primary active membership) ---
+    primary_roi_out = next((item for item in memberships_roi if item.is_active), None)
+    if primary_roi_out is not None and plan.is_gym_member:
+        primary_membership_id: str | None = primary_roi_out.membership_id
+        gym_period_checkins = period_checkins_by_membership[primary_roi_out.membership_id]
+        total_cost = primary_roi_out.total_cost
+        membership_roi = MembershipROISummary(
+            is_gym_member=True,
+            gym_name=primary_roi_out.name,
+            total_cost=primary_roi_out.total_cost,
+            currency=primary_roi_out.currency,
+            start_date=primary_roi_out.start_date,
+            end_date=primary_roi_out.end_date,
+            target_cost_per_visit=primary_roi_out.target_cost_per_visit,
+            gym_visits_in_period=primary_roi_out.gym_visits_in_period,
+            current_cost_per_visit=primary_roi_out.current_cost_per_visit,
+            next_visit_cost_per_visit=primary_roi_out.next_visit_cost_per_visit,
+            savings_on_next_visit=primary_roi_out.savings_on_next_visit,
+            target_visits_needed=primary_roi_out.target_visits_needed,
+            visits_remaining_to_target=primary_roi_out.visits_remaining_to_target,
+            days_total=primary_roi_out.days_total,
+            days_elapsed=primary_roi_out.days_elapsed,
+            days_remaining=primary_roi_out.days_remaining,
+            time_progress_pct=primary_roi_out.time_progress_pct,
+            visit_progress_pct=primary_roi_out.visit_progress_pct,
+            projected_annual_visits=primary_roi_out.projected_annual_visits,
+            projected_cost_per_visit=primary_roi_out.projected_cost_per_visit,
+            required_weekly_gym_pace=primary_roi_out.required_weekly_gym_pace,
+        )
     else:
-        days_elapsed = (today - plan.start_date).days + 1
-    days_remaining = max(0, days_total - days_elapsed)
-
-    time_progress_pct = round((days_elapsed / days_total) * 100.0, 1)
-    visit_progress_pct: float | None = (
-        round((gym_visits_in_period / target_visits_needed) * 100.0, 1)
-        if target_visits_needed and target_visits_needed > 0
-        else None
-    )
-
-    projected_annual_visits: float | None = None
-    projected_cost_per_visit: float | None = None
-    if days_elapsed >= 1 and gym_visits_in_period >= 1:
-        projected_annual_visits = round((gym_visits_in_period / days_elapsed) * days_total, 1)
-        if projected_annual_visits > 0:
-            projected_cost_per_visit = round(total_cost / projected_annual_visits, 2)
-
-    required_weekly_gym_pace: float | None = None
-    if visits_remaining_to_target is not None:
-        if visits_remaining_to_target == 0:
-            required_weekly_gym_pace = 0.0
-        elif days_remaining > 0:
-            remaining_weeks = max(days_remaining / 7.0, 1.0)
-            required_weekly_gym_pace = round(visits_remaining_to_target / remaining_weeks, 2)
-
-    membership_roi = MembershipROISummary(
-        is_gym_member=plan.is_gym_member,
-        gym_name=plan.gym_name,
-        total_cost=total_cost,
-        currency=plan.currency,
-        start_date=plan.start_date,
-        end_date=plan.end_date,
-        target_cost_per_visit=plan.target_cost_per_visit,
-        gym_visits_in_period=gym_visits_in_period,
-        current_cost_per_visit=current_cost_per_visit,
-        next_visit_cost_per_visit=next_visit_cost_per_visit,
-        savings_on_next_visit=savings_on_next_visit,
-        target_visits_needed=target_visits_needed,
-        visits_remaining_to_target=visits_remaining_to_target,
-        days_total=days_total,
-        days_elapsed=days_elapsed,
-        days_remaining=days_remaining,
-        time_progress_pct=time_progress_pct,
-        visit_progress_pct=visit_progress_pct,
-        projected_annual_visits=projected_annual_visits,
-        projected_cost_per_visit=projected_cost_per_visit,
-        required_weekly_gym_pace=required_weekly_gym_pace,
-    )
+        primary_membership_id = None
+        gym_period_checkins = [
+            c
+            for c in checkins
+            if c.venue_type == "gym"
+            and c.membership_id is None
+            and plan.start_date <= c.checkin_date <= plan.end_date
+        ]
+        fallback_metrics = _compute_roi_metrics(
+            raw_total_cost=plan.total_cost,
+            start_date=plan.start_date,
+            end_date=plan.end_date,
+            target_cost_per_visit=plan.target_cost_per_visit,
+            period_checkins=gym_period_checkins,
+            today=today,
+        )
+        total_cost = fallback_metrics["total_cost"]
+        membership_roi = MembershipROISummary(
+            is_gym_member=plan.is_gym_member,
+            gym_name=plan.gym_name,
+            currency=plan.currency,
+            start_date=plan.start_date,
+            end_date=plan.end_date,
+            target_cost_per_visit=plan.target_cost_per_visit,
+            **fallback_metrics,
+        )
 
     # --- Overall Stats ---
     total_workouts = len(checkins)
@@ -434,9 +581,9 @@ def compute_analytics_summary(
 
     monthly_trend: list[MonthlyTrendItem] = []
     for offset in range(-11, 1):
-        y, m = _shift_month(today.year, today.month, offset)
-        ym = f"{y:04d}-{m:02d}"
-        m_end = _month_end_date(y, m)
+        y, mo = _shift_month(today.year, today.month, offset)
+        ym = f"{y:04d}-{mo:02d}"
+        m_end = _month_end_date(y, mo)
         g_cnt = month_gym.get(ym, 0)
         ng_cnt = month_non_gym.get(ym, 0)
         cum_gym = sum(1 for c in gym_period_checkins if c.checkin_date <= m_end)
@@ -486,6 +633,8 @@ def compute_analytics_summary(
         today=today,
         today_checkins=today_checkins,
         roi=membership_roi,
+        memberships_roi=memberships_roi,
+        primary_membership_id=primary_membership_id,
         overall=overall_stats,
     )
 
@@ -493,6 +642,7 @@ def compute_analytics_summary(
         as_of_date=today,
         timezone=str(tz),
         membership_roi=membership_roi,
+        memberships_roi=memberships_roi,
         overall_stats=overall_stats,
         category_breakdown=category_breakdown,
         monthly_trend=monthly_trend,

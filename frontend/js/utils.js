@@ -60,6 +60,42 @@ export function formatNumber(value, decimals = 0) {
   });
 }
 
+export function formatDurationShort(minutes) {
+  const m = Number(minutes);
+  if (!Number.isFinite(m) || m <= 0) return '';
+  if (m % 60 === 0) return `${m / 60} ชม.`;
+  return `${m} นาที`;
+}
+
+/**
+ * Build a complete PUT /api/v1/membership payload preserving v2 & v2.1 fields
+ * (saved_locations, favorites, reminder_night_before_time, reminder_same_day_lead_minutes).
+ */
+export function buildMembershipUpdatePayload(membership, overrides = {}) {
+  return {
+    is_gym_member: Boolean(membership?.is_gym_member),
+    gym_name: membership?.gym_name || 'My Gym',
+    total_cost: membership?.total_cost ?? 0,
+    currency: membership?.currency || 'THB',
+    start_date: membership?.start_date,
+    end_date: membership?.end_date,
+    target_cost_per_visit: membership?.target_cost_per_visit ?? null,
+    weekly_goal_days: membership?.weekly_goal_days ?? 3,
+    planned_sessions: membership?.planned_sessions || [],
+    inactivity_alert_days: membership?.inactivity_alert_days ?? 4,
+    rest_mode_until: membership?.rest_mode_until ?? null,
+    saved_locations: membership?.saved_locations || [],
+    favorites: membership?.favorites || [],
+    reminder_night_before_time: membership?.reminder_night_before_time || '20:00',
+    reminder_same_day_lead_minutes:
+      membership?.reminder_same_day_lead_minutes !== null &&
+      membership?.reminder_same_day_lead_minutes !== undefined
+        ? membership.reminder_same_day_lead_minutes
+        : 60,
+    ...overrides,
+  };
+}
+
 /**
  * Parse YYYY-MM-DD safely as a local calendar date (avoids UTC midnight shift).
  */
@@ -95,6 +131,45 @@ export function getTodayISO(timezone) {
     }
   }
   return toISODate(new Date());
+}
+
+/**
+ * Return current local time as 24-hour "HH:MM" in the given IANA timezone.
+ */
+export function getCurrentTimeHHMM(timezone) {
+  const now = new Date();
+  if (timezone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: timezone,
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+        hourCycle: 'h23',
+      }).formatToParts(now);
+      let hour = parts.find((p) => p.type === 'hour')?.value;
+      const minute = parts.find((p) => p.type === 'minute')?.value;
+      if (hour === '24') hour = '00';
+      if (hour && minute && /^\d{2}$/.test(hour) && /^\d{2}$/.test(minute)) {
+        return `${hour}:${minute}`;
+      }
+    } catch {
+      // Fallback to browser local clock
+    }
+  }
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Convert "HH:MM" to minutes since midnight (0..1439), or null if invalid.
+ */
+export function parseHHMMToMinutes(hhmm) {
+  if (typeof hhmm !== 'string') return null;
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
+  if (!match) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
 }
 
 export function addDaysISO(isoDate, deltaDays) {
@@ -190,7 +265,7 @@ export function announce(message) {
   });
 }
 
-export function showToast(message, type = 'info', durationMs = 3600) {
+export function showToast(message, type = 'info', durationMs = 3600, options = null) {
   const container = document.getElementById('toast-container');
   if (!container) return;
 
@@ -199,8 +274,28 @@ export function showToast(message, type = 'info', durationMs = 3600) {
   toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
 
   const textSpan = document.createElement('span');
+  textSpan.className = 'toast-text';
   textSpan.textContent = message;
   toast.appendChild(textSpan);
+
+  const actionsWrap = document.createElement('div');
+  actionsWrap.className = 'toast-actions';
+
+  if (options && typeof options.actionLabel === 'string' && typeof options.onAction === 'function') {
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.className = 'toast-action-btn';
+    actionBtn.textContent = options.actionLabel;
+    actionBtn.addEventListener('click', async () => {
+      actionBtn.disabled = true;
+      try {
+        await options.onAction();
+      } finally {
+        if (toast.isConnected) toast.remove();
+      }
+    });
+    actionsWrap.appendChild(actionBtn);
+  }
 
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
@@ -208,7 +303,9 @@ export function showToast(message, type = 'info', durationMs = 3600) {
   closeBtn.setAttribute('aria-label', 'ปิดการแจ้งเตือน');
   closeBtn.textContent = '×';
   closeBtn.addEventListener('click', () => toast.remove());
-  toast.appendChild(closeBtn);
+  actionsWrap.appendChild(closeBtn);
+
+  toast.appendChild(actionsWrap);
 
   container.appendChild(toast);
   announce(message);
