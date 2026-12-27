@@ -1,0 +1,346 @@
+/* ==========================================================================
+   MyGym Diary — Design System Tokens (Clean Minimal & Modern Light)
+   File: frontend/css/tokens.css
+   Author: 03. UI/UX & Creative Media Specialist
+   ========================================================================== */
+
+:root {
+  /* ------------------------------------------------------------------------
+     1. Surfaces & Backgrounds (Clean Minimal Modern Light)
+     ------------------------------------------------------------------------ */
+  --bg-canvas: #F8FAFC;                 /* Main app canvas (Slate 50) */
+  --bg-surface: #FFFFFF;                /* Primary cards & sheets */
+  --bg-surface-subtle: #F1F5F9;         /* Segmented tracks, pill wells, secondary panels */
+  --bg-surface-hover: #F8FAFC;          /* Interactive list / card hover tint */
+  --bg-surface-pressed: #E2E8F0;        /* Active press feedback */
+  --bg-glass: rgba(255, 255, 255, 0.88);/* Frosted mobile nav & sticky topbar */
+  --bg-overlay: rgba(15, 23, 42, 0.48); /* Modal & drawer backdrop */
+
+  /* ------------------------------------------------------------------------
+     2. Ink & Typography Colors (WCAG AA+ on #FFFFFF & #F8FAFC)
+     ------------------------------------------------------------------------ */
+  --ink-primary: #0F172A;               /* Headings, hero ROI figures, primary labels (17.4:1) */
+  --ink-secondary: #475569;             /* Subtitles, body text, form labels (7.5:1) */
+  --ink-muted: #64748B;                 /* Captions, timestamps, placeholders (4.7:1) */
+  --ink-disabled: #94A3B8;              /* Disabled controls */
+  --ink-inverse: #FFFFFF;               /* Text on solid brand buttons */
+
+  /* ------------------------------------------------------------------------
+     3. Brand Palette (Emerald-Teal Primary + Indigo/Sky Accent)
+     ------------------------------------------------------------------------ */
+  --brand-primary: #0D9488;             /* Core Gym / ROI vitality button & active fill */
+  --brand-primary-hover: #0F766E;       /* Hover & AA small-text compliant teal (5.4:1) */
+  --brand-primary-active: #115E59;      /* Active press state */
+  --brand-primary-text: #0F766E;        /* Small text links & highlights on white */
+  --brand-primary-soft: #CCFBF1;        /* Subtle progress track / highlight */
+  --brand-primary-tint: #F0FDFA;        /* Very light hero tint */
+  --brand-gradient: linear-gradient(135deg, #0D9488 0%, #0F766E 100%);
+  --brand-hero-tint: linear-gradient(180deg, #F0FDFA 0%, #FFFFFF 100%);
+
+  --brand-accent: #2563EB;              /* Secondary Indigo/Blue accent (5.17:1) */
+  --brand-accent-hover: #1D4ED8;
+  --brand-accent-text: #1D4ED8;
+  --brand-accent-soft: #DBEAFE;
+  --brand-accent-tint: #EFF6FF;
+
+  /* ------------------------------------------------------------------------
+     4. Semantic Status Tokens
+     ------------------------------------------------------------------------ */
+  --status-success: #059669;
+  --status-success-bg: #ECFDF5;
+  --status-success-fg: #047857;
+  --status-success-border: #A7F3D0;
+
+  --status-warning: #D97706;
+  --status-warning-bg: #FFFBEB;
+  --status-warning-fg: #B45309;
+  --status-warning-border: #FDE68A;
+
+  --status-danger: #DC2626;
+  --status-danger-bg: #FEF2F2;
+  --status-danger-fg: #B91C1C;
+  --status-danger-border: #FECACA;
+
+  --status-info: #0284C7;
+  --status-info-bg: #F0F9FF;
+  --status-info-fg: #0369A1;
+  --status-info-border: #BAE6FD;
+
+  /* ------------------------------------------------------------------------
+     5. Venue Type Badge / Pill Tokens (2 Core Venues)
+     ------------------------------------------------------------------------ */
+  /* gym: สมาชิกยิม — Emerald / Teal */
+  --venue-gym-bg: #F0FDFA;
+  --venue-gym-fg: #0F766E;
+  --venue-gym-border: #99F6E4;
+  --venue-gym-accent: #0D9488;
+
+  /* non_gym: นอกยิม / ทั่วไป — Sky / Indigo */
+  --venue-non-gym-bg: #EFF6FF;
+  --venue-non-gym-fg: #1D4ED8;
+  --venue-non-gym-border: #BFDBFE;
+  --venue-non-gym-accent: #2563EB;
+
+  /* ------------------------------------------------------------------------
+     6. Workout Category Badge / Pill Tokens (7 Categories — Harmonious & AA)
+     ------------------------------------------------------------------------ */
+  /* 1. weight_training (เวทเทรนนิ่ง) — Deep Indigo */
+  --cat-weight-bg: #EEF2FF;
+  --cat-weight-fg: #3730A3;
+  --cat-weight-border: #C7D2FE;
+  --cat-weight-accent: #4F46E5;
+
+  /* 2. running (วิ่ง) — Warm Coral / Orange */
+  --cat-running-bg: #FFF7ED;
+  --cat-running-fg: #C2410C;
+  --cat-running-border: #FED7AA;
+  --cat-running-accent: #EA580C;
+
+  /* 3. cardio (คาร์ดิโอ / HIIT) — Rose */
+  --cat-cardio-bg: #FFF1F2;
+  --cat-cardio-fg: #BE123C;
+  --cat-cardio-border: #FECDD3;
+  --cat-cardio-accent: #E11D48;
+
+  /* 4. class (คลาส / โยคะ) — Orchid Purple */
+  --cat-class-bg: #FAF5FF;
+  --cat-class-fg: #7E22CE;
+  --cat-class-border: #E9D5FF;
+  --cat-class-accent: #9333EA;
+
+  /* 5. swimming (ว่ายน้ำ) — Clear Aqua / Cyan */
+  --cat-swimming-bg: #ECFEFF;
+  --cat-swimming-fg: #0E7490;
+  --cat-swimming-border: #A5F3FC;
+  --cat-swimming-accent: #0891B2;
+
+  /* 6. climbing (ปีนผา) — Terracotta Amber */
+  --cat-climbing-bg: #FFFBEB;
+  --cat-climbing-fg: #B45309;
+  --cat-climbing-border: #FDE68A;
+  --cat-climbing-accent: #D97706;
+
+  /* 7. outdoor_sport (กีฬากลางแจ้ง / อื่นๆ) — Fresh Leaf Green */
+  --cat-outdoor-bg: #F0FDF4;
+  --cat-outdoor-fg: #15803D;
+  --cat-outdoor-border: #BBF7D0;
+  --cat-outdoor-accent: #16A34A;
+
+  /* ------------------------------------------------------------------------
+     7. 52-Week Heatmap & Chart Palette
+     ------------------------------------------------------------------------ */
+  --heat-0: #F1F5F9;                    /* No workout */
+  --heat-1: #CCFBF1;                    /* 1 workout (light) */
+  --heat-2: #5EEAD4;                    /* Medium */
+  --heat-3: #14B8A6;                    /* Strong */
+  --heat-4: #0F766E;                    /* High / multi-session */
+
+  --heat-nongym-1: #DBEAFE;             /* Non-gym workout day (single) */
+  --heat-nongym-2: #60A5FA;             /* Non-gym strong */
+  --heat-nongym-3: #2563EB;             /* Non-gym multi */
+
+  --chart-grid: #E2E8F0;
+  --chart-axis: #94A3B8;
+  --chart-roi-line: #0D9488;
+  --chart-roi-area: rgba(13, 148, 136, 0.12);
+  --chart-target-line: #94A3B8;
+
+  /* ------------------------------------------------------------------------
+     8. Borders, Elevation & Focus Rings
+     ------------------------------------------------------------------------ */
+  --border-subtle: #E2E8F0;             /* Hairline card & divider border */
+  --border-strong: #CBD5E1;             /* Form inputs & interactive outlines */
+  --border-focus: #0D9488;
+
+  --focus-ring: 0 0 0 3px rgba(13, 148, 136, 0.24);
+  --focus-ring-accent: 0 0 0 3px rgba(37, 99, 235, 0.22);
+
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.07), 0 2px 4px -2px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 12px 28px -6px rgba(15, 23, 42, 0.10), 0 4px 10px -4px rgba(15, 23, 42, 0.05);
+  --shadow-nav: 0 -2px 12px rgba(15, 23, 42, 0.05);
+
+  /* ------------------------------------------------------------------------
+     9. Typography (Thai + English Modern Stack)
+     ------------------------------------------------------------------------ */
+  --font-sans: 'Plus Jakarta Sans', 'Noto Sans Thai', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+
+  /* Type Scale */
+  --text-xs: 0.75rem;                   /* 12px — badges, micro-labels */
+  --text-sm: 0.875rem;                  /* 14px — secondary copy, inputs, pills */
+  --text-base: 0.9375rem;               /* 15px — Thai-optimal body size */
+  --text-md: 1rem;                      /* 16px — card titles, buttons */
+  --text-lg: 1.125rem;                  /* 18px — section headers */
+  --text-xl: 1.375rem;                  /* 22px — page titles */
+  --text-2xl: 1.75rem;                  /* 28px — key stat values */
+  --text-hero: clamp(2.125rem, 6vw, 3rem); /* 34px–48px — ROI Cost/Visit Hero */
+
+  /* Line Heights (Generous for Thai diacritics & tone marks) */
+  --leading-tight: 1.25;
+  --leading-snug: 1.4;
+  --leading-normal: 1.55;
+  --leading-relaxed: 1.7;
+
+  /* Font Weights */
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* ------------------------------------------------------------------------
+     10. Spacing, Radii & Layout Architecture
+     ------------------------------------------------------------------------ */
+  --space-1: 0.25rem;                   /* 4px */
+  --space-2: 0.5rem;                    /* 8px */
+  --space-3: 0.75rem;                   /* 12px */
+  --space-4: 1rem;                      /* 16px */
+  --space-5: 1.25rem;                   /* 20px */
+  --space-6: 1.5rem;                    /* 24px */
+  --space-8: 2rem;                      /* 32px */
+  --space-10: 2.5rem;                   /* 40px */
+  --space-12: 3rem;                     /* 48px */
+
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --radius-xl: 24px;
+  --radius-pill: 9999px;
+
+  /* Responsive Shell & PWA Safe-Area Insets */
+  --container-max: 1120px;
+  --sidebar-width: 244px;
+  --topbar-height: 60px;
+  --bottom-nav-height: 68px;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  --page-padding-x: var(--space-4);
+  --card-padding: var(--space-5);
+
+  /* Z-Index Layers */
+  --z-base: 1;
+  --z-sticky: 20;
+  --z-nav: 30;
+  --z-popover: 40;
+  --z-modal: 50;
+  --z-toast: 60;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-fast: 140ms;
+  --duration-base: 220ms;
+  --duration-slow: 360ms;
+}
+
+@media (min-width: 768px) {
+  :root {
+    --page-padding-x: var(--space-6);
+    --card-padding: var(--space-6);
+  }
+}
+
+/* ==========================================================================
+   Utility & Semantic Token Helpers
+   ========================================================================== */
+
+/* Tabular numerals for ROI currency, visit counts, streaks, and percentages */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
+
+/* Venue Data-Attribute Token Mapping */
+[data-venue="gym"] {
+  --pill-bg: var(--venue-gym-bg);
+  --pill-fg: var(--venue-gym-fg);
+  --pill-border: var(--venue-gym-border);
+  --pill-accent: var(--venue-gym-accent);
+}
+
+[data-venue="non_gym"] {
+  --pill-bg: var(--venue-non-gym-bg);
+  --pill-fg: var(--venue-non-gym-fg);
+  --pill-border: var(--venue-non-gym-border);
+  --pill-accent: var(--venue-non-gym-accent);
+}
+
+/* 7 Workout Categories Data-Attribute Token Mapping */
+[data-category="weight_training"] {
+  --pill-bg: var(--cat-weight-bg);
+  --pill-fg: var(--cat-weight-fg);
+  --pill-border: var(--cat-weight-border);
+  --pill-accent: var(--cat-weight-accent);
+}
+
+[data-category="running"] {
+  --pill-bg: var(--cat-running-bg);
+  --pill-fg: var(--cat-running-fg);
+  --pill-border: var(--cat-running-border);
+  --pill-accent: var(--cat-running-accent);
+}
+
+[data-category="cardio"] {
+  --pill-bg: var(--cat-cardio-bg);
+  --pill-fg: var(--cat-cardio-fg);
+  --pill-border: var(--cat-cardio-border);
+  --pill-accent: var(--cat-cardio-accent);
+}
+
+[data-category="class"] {
+  --pill-bg: var(--cat-class-bg);
+  --pill-fg: var(--cat-class-fg);
+  --pill-border: var(--cat-class-border);
+  --pill-accent: var(--cat-class-accent);
+}
+
+[data-category="swimming"] {
+  --pill-bg: var(--cat-swimming-bg);
+  --pill-fg: var(--cat-swimming-fg);
+  --pill-border: var(--cat-swimming-border);
+  --pill-accent: var(--cat-swimming-accent);
+}
+
+[data-category="climbing"] {
+  --pill-bg: var(--cat-climbing-bg);
+  --pill-fg: var(--cat-climbing-fg);
+  --pill-border: var(--cat-climbing-border);
+  --pill-accent: var(--cat-climbing-accent);
+}
+
+[data-category="outdoor_sport"] {
+  --pill-bg: var(--cat-outdoor-bg);
+  --pill-fg: var(--cat-outdoor-fg);
+  --pill-border: var(--cat-outdoor-border);
+  --pill-accent: var(--cat-outdoor-accent);
+}
+
+/* Accessible Pill Component Primitive */
+.token-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.625rem;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-snug);
+  color: var(--pill-fg, var(--ink-secondary));
+  background-color: var(--pill-bg, var(--bg-surface-subtle));
+  border: 1px solid var(--pill-border, var(--border-subtle));
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+}
+
+/* Reduced Motion Respect */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-fast: 0ms;
+    --duration-base: 0ms;
+    --duration-slow: 0ms;
+  }
+}
