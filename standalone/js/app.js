@@ -23,6 +23,7 @@ import { renderPlannerView } from './views/planner.js';
 import { renderStatsView } from './views/stats.js';
 
 const VALID_TABS = new Set(NAV_TABS.map((t) => t.id));
+let activeViewCleanup = null;
 
 const appState = {
   profile: null,
@@ -106,6 +107,15 @@ function refreshData() {
 function renderApp() {
   const root = document.getElementById('app');
   if (!root || !appState.summary) return;
+
+  if (typeof activeViewCleanup === 'function') {
+    try {
+      activeViewCleanup();
+    } catch {
+      // Ignore view teardown errors
+    }
+    activeViewCleanup = null;
+  }
 
   const brandSrc = escapeHtml(getBrandIconSrc());
   const displayName = appState.profile?.display_name || 'My Gym Diary';
@@ -228,13 +238,13 @@ function renderApp() {
   };
 
   if (appState.activeTab === 'home') {
-    renderHomeView(mainEl, viewCtx);
+    activeViewCleanup = renderHomeView(mainEl, viewCtx) || null;
   } else if (appState.activeTab === 'calendar') {
-    renderCalendarView(mainEl, viewCtx);
+    activeViewCleanup = renderCalendarView(mainEl, viewCtx) || null;
   } else if (appState.activeTab === 'planner') {
-    renderPlannerView(mainEl, viewCtx);
+    activeViewCleanup = renderPlannerView(mainEl, viewCtx) || null;
   } else if (appState.activeTab === 'stats') {
-    renderStatsView(mainEl, viewCtx);
+    activeViewCleanup = renderStatsView(mainEl, viewCtx) || null;
   }
 }
 

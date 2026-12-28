@@ -127,6 +127,8 @@ def create_checkin(
         venue_type=payload.venue_type,
         category=payload.category,
         location_name=payload.location_name,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
         workout_tags=payload.workout_tags,
         duration_minutes=payload.duration_minutes,
         note=payload.note,

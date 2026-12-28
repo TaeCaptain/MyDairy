@@ -16,6 +16,7 @@ from app.schemas import (
     ExportBackupOut,
     FavoritePreset,
     GymMembershipOut,
+    LocationPin,
     ScheduledPlanOut,
     UserOut,
 )
@@ -63,6 +64,7 @@ def export_json_backup(
         membership=build_membership_out(plan, memberships),
         memberships=[GymMembershipOut.model_validate(m) for m in memberships],
         saved_locations=list(plan.saved_locations or []),
+        location_pins=[LocationPin.model_validate(p) for p in (plan.location_pins or [])],
         favorites=[FavoritePreset.model_validate(f) for f in (plan.favorites or [])],
         checkins=[CheckInOut.model_validate(item) for item in checkins],
         scheduled_plans=[ScheduledPlanOut.model_validate(item) for item in scheduled_plans],

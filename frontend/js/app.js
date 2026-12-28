@@ -37,6 +37,19 @@ const REMINDER_POLL_INTERVAL_MS = 30000;
 let reminderTimerId = null;
 let reminderVisibilityBound = false;
 let lastReminderSignature = '';
+let activeViewCleanup = null;
+
+function runActiveViewCleanup() {
+  if (typeof activeViewCleanup === 'function') {
+    const fn = activeViewCleanup;
+    activeViewCleanup = null;
+    try {
+      fn();
+    } catch {
+      // Ignore cleanup errors on already-detached views
+    }
+  }
+}
 
 function buildReminderSignature(evaluation) {
   const dueSig = evaluation.dueAndOverduePlans
@@ -118,6 +131,7 @@ function setTab(tabId, actionOptions = null) {
 }
 
 function handleLogout({ silent = false } = {}) {
+  runActiveViewCleanup();
   stopReminderScheduler();
   closeModal();
   setStoredToken(null);
@@ -221,6 +235,7 @@ function renderLoadErrorCard() {
 }
 
 function renderApp() {
+  runActiveViewCleanup();
   const root = document.getElementById('app');
   if (!root) return;
 
@@ -403,6 +418,18 @@ function renderApp() {
       return action;
     },
     onRefresh: () => fetchAllData({ initial: false }),
+    onBackgroundSync: async () => {
+      try {
+        const [summary, membership] = await Promise.all([
+          api.analytics.summary(),
+          api.membership.get(),
+        ]);
+        appState.summary = summary;
+        appState.membership = membership;
+      } catch {
+        // Non-blocking background sync
+      }
+    },
     onNavigate: (tab, actionOptions = null) => setTab(tab, actionOptions),
     onUserUpdated: (updated) => {
       appState.user = updated;
@@ -410,14 +437,18 @@ function renderApp() {
     onLogout: () => handleLogout(),
   };
 
+  let cleanup = null;
   if (appState.activeTab === 'home') {
-    renderHomeView(mainEl, viewCtx);
+    cleanup = renderHomeView(mainEl, viewCtx);
   } else if (appState.activeTab === 'calendar') {
-    renderCalendarView(mainEl, viewCtx);
+    cleanup = renderCalendarView(mainEl, viewCtx);
   } else if (appState.activeTab === 'planner') {
-    renderPlannerView(mainEl, viewCtx);
+    cleanup = renderPlannerView(mainEl, viewCtx);
   } else if (appState.activeTab === 'stats') {
-    renderStatsView(mainEl, viewCtx);
+    cleanup = renderStatsView(mainEl, viewCtx);
+  }
+  if (typeof cleanup === 'function') {
+    activeViewCleanup = cleanup;
   }
 }
 

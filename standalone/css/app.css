@@ -3223,3 +3223,678 @@ a:hover {
   background: transparent;
   border: 1.5px dashed var(--brand-accent);
 }
+
+/* ==========================================================================
+   v2.2 Interactive Workout Locations Map & Pin Picker
+   ========================================================================== */
+
+.workout-map-card {
+  overflow: hidden;
+}
+
+.map-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: var(--space-3);
+}
+
+.map-style-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.map-style-btn {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  transition: all var(--duration-fast) var(--ease-out);
+}
+
+.map-style-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--brand-primary-text);
+  border-color: var(--venue-gym-border);
+  box-shadow: var(--shadow-xs);
+}
+
+.map-style-toggle-sm .map-style-btn {
+  min-height: 30px;
+  padding: 0 8px;
+}
+
+.map-filters-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: var(--space-3);
+}
+
+.map-filter-field {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.map-filter-select {
+  min-height: 38px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  font-size: var(--text-xs);
+}
+
+.map-count-caption {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.workout-map-stage {
+  position: relative;
+  min-width: 0;
+}
+
+.workout-map-canvas {
+  position: relative;
+  isolation: isolate;
+  z-index: 1;
+  width: 100%;
+  height: 320px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
+  overflow: hidden;
+}
+
+@media (min-width: 768px) {
+  .workout-map-canvas {
+    height: 380px;
+  }
+}
+
+.map-empty-hint {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px dashed var(--border-strong);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  text-align: center;
+}
+
+.map-legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: var(--space-3);
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.map-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.map-legend-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.map-legend-dot.is-gym {
+  background: var(--venue-gym-accent);
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 0 0 1px var(--venue-gym-accent);
+}
+
+.map-legend-dot.is-non-gym {
+  background: var(--venue-non-gym-accent);
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 0 0 1px var(--venue-non-gym-accent);
+}
+
+.map-legend-dot.is-mixed {
+  background: linear-gradient(135deg, var(--venue-gym-accent) 50%, var(--venue-non-gym-accent) 50%);
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 0 0 1px var(--ink-muted);
+}
+
+.map-legend-dot.is-saved {
+  background: var(--bg-surface);
+  border: 1.5px dashed var(--venue-gym-accent);
+}
+
+/* Custom Leaflet DivIcon Markers */
+.map-pin-icon-wrapper {
+  background: transparent;
+  border: none;
+}
+
+.map-pin-marker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: var(--weight-bold);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.22);
+  border: 2.5px solid #FFFFFF;
+  transition: transform var(--duration-fast) var(--ease-out);
+}
+
+.map-pin-marker:hover {
+  transform: scale(1.08);
+}
+
+.map-pin-gym {
+  background: var(--venue-gym-accent);
+  color: #FFFFFF;
+}
+
+.map-pin-non-gym {
+  background: var(--venue-non-gym-accent);
+  color: #FFFFFF;
+}
+
+.map-pin-mixed {
+  background: linear-gradient(135deg, var(--venue-gym-accent) 50%, var(--venue-non-gym-accent) 50%);
+  color: #FFFFFF;
+}
+
+.map-pin-saved {
+  background: rgba(255, 255, 255, 0.96);
+  color: var(--venue-gym-fg);
+  border: 2px dashed var(--venue-gym-accent);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
+}
+
+.map-picker-marker {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--brand-primary);
+  color: #FFFFFF;
+  border: 3px solid #FFFFFF;
+  box-shadow: 0 4px 14px rgba(13, 148, 136, 0.38);
+  font-size: 16px;
+}
+
+/* Leaflet Popup Styling (Clean Light) */
+.workout-map-canvas .leaflet-popup-content-wrapper {
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  border: 1px solid var(--border-subtle);
+  padding: 0;
+}
+
+.workout-map-canvas .leaflet-popup-content {
+  margin: 12px 14px;
+  font-family: var(--font-sans);
+  color: var(--ink-primary);
+}
+
+.map-popup-content {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.map-popup-title {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+  color: var(--ink-primary);
+  line-height: var(--leading-snug);
+  word-break: break-word;
+}
+
+.map-popup-address {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.map-popup-stats {
+  font-size: var(--text-xs);
+  color: var(--brand-primary-text);
+  background: var(--brand-primary-tint);
+  border: 1px solid var(--venue-gym-border);
+  border-radius: var(--radius-xs);
+  padding: 4px 8px;
+}
+
+.map-popup-meta {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.map-popup-coords {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+}
+
+.map-popup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.map-nav-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.map-nav-link:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--brand-primary);
+  color: var(--brand-primary-text);
+  text-decoration: none;
+}
+
+.map-popup-edit-btn {
+  min-height: 30px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+/* Offline Map Fallback Summary List */
+.map-offline-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.map-offline-banner {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--status-warning-bg);
+  border: 1px solid var(--status-warning-border);
+  color: var(--status-warning-fg);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+}
+
+.map-fallback-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.map-fallback-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.map-fallback-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.map-fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.map-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: var(--weight-bold);
+  flex-shrink: 0;
+}
+
+/* Unpinned Locations Quick-Pin Strip */
+.unpinned-strip-box {
+  margin-top: var(--space-4);
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  border: 1px dashed var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.unpinned-strip-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+
+.unpinned-chips-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.unpinned-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  transition: all var(--duration-fast) var(--ease-out);
+}
+
+.unpinned-chip-btn:hover {
+  border-color: var(--brand-primary);
+  background: var(--brand-primary-tint);
+  color: var(--brand-primary-text);
+}
+
+.unpinned-chip-count {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-subtle);
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+/* Inline Pin Buttons on Branch Tags & Saved Outdoor Chips */
+.branch-tag-with-pin {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 4px;
+}
+
+.chip-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 3px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0.6;
+  transition: all var(--duration-fast) var(--ease-out);
+}
+
+.chip-pin-btn:hover {
+  opacity: 1;
+  background: var(--brand-primary-tint);
+  border-color: var(--venue-gym-border);
+}
+
+.chip-pin-btn.is-pinned {
+  opacity: 1;
+  background: var(--venue-gym-bg);
+  border-color: var(--venue-gym-accent);
+}
+
+/* Home Quick Check-In Compact Pin Button & GPS Readout */
+.qc-location-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+.qc-location-input-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.btn-qc-pin {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  transition: all var(--duration-fast) var(--ease-out);
+}
+
+.btn-qc-pin:hover {
+  border-color: var(--brand-primary);
+  color: var(--brand-primary-text);
+  background: var(--brand-primary-tint);
+}
+
+.btn-qc-pin.is-pinned {
+  background: var(--venue-gym-bg);
+  color: var(--venue-gym-fg);
+  border-color: var(--venue-gym-accent);
+  box-shadow: 0 0 0 1px var(--venue-gym-accent);
+}
+
+.btn-qc-pin.is-pinned[data-venue="non_gym"] {
+  background: var(--venue-non-gym-bg);
+  color: var(--venue-non-gym-fg);
+  border-color: var(--venue-non-gym-accent);
+  box-shadow: 0 0 0 1px var(--venue-non-gym-accent);
+}
+
+.qc-gps-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--status-info-bg);
+  border: 1px solid var(--status-info-border);
+  color: var(--status-info-fg);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  max-width: 100%;
+}
+
+.qc-gps-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.qc-gps-clear-btn:hover {
+  background: rgba(2, 132, 199, 0.14);
+}
+
+/* Location Pin Picker Modal */
+.pin-methods-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.pin-gps-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pin-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.pin-search-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  text-align: left;
+  transition: border-color var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out);
+}
+
+.pin-search-item:hover {
+  border-color: var(--brand-primary);
+  background: var(--brand-primary-tint);
+}
+
+.pin-search-item-title {
+  font-size: var(--text-xs);
+  color: var(--ink-primary);
+}
+
+.pin-search-item-sub {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.pin-mini-map-host {
+  min-width: 0;
+}
+
+.pin-modal-map {
+  position: relative;
+  isolation: isolate;
+  z-index: 1;
+  width: 100%;
+  height: 240px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-subtle);
+  overflow: hidden;
+}
+
+.pin-coords-readout {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.pin-coords-readout.has-coords {
+  background: var(--venue-gym-bg);
+  border-color: var(--venue-gym-border);
+  color: var(--venue-gym-fg);
+}
+
+.pin-save-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.pin-save-checkbox-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--brand-primary);
+}
+
+.pin-modal-footer {
+  justify-content: space-between;
+}
+
+/* Clean Light OSM Tile Filter (zero-watermark soft silver-white aesthetic keeping pins vibrant) */
+.map-style-clean .leaflet-tile-pane {
+  filter: grayscale(70%) brightness(1.06) contrast(0.92) saturate(0.45);
+  transition: filter 220ms ease;
+}
+
+/* Crisp solid white Leaflet popup card (prevents underlying street lines bleeding through) */
+.workout-map-canvas .leaflet-popup-content-wrapper,
+.workout-map-canvas .leaflet-popup-tip {
+  background: #ffffff;
+  color: var(--ink-primary);
+  box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.16), 0 4px 10px -6px rgba(15, 23, 42, 0.1);
+}

@@ -1,11 +1,13 @@
 /* MyGym Diary Standalone — Pure Offline-First Service Worker (Zero Server / Zero API) */
 
-const CACHE_NAME = 'mygym-diary-standalone-v2-1';
+const CACHE_NAME = 'mygym-diary-standalone-v2-2';
 
 const APP_SHELL_RELATIVE = [
   './',
   './index.html',
   './manifest.webmanifest',
+  './vendor/leaflet/leaflet.css',
+  './vendor/leaflet/leaflet.js',
   './css/tokens.css',
   './css/app.css',
   './icons/icon.svg',
@@ -18,6 +20,7 @@ const APP_SHELL_RELATIVE = [
   './js/local-engine.js',
   './js/notifications.js',
   './js/charts.js',
+  './js/map.js',
   './js/views/home.js',
   './js/views/calendar.js',
   './js/views/planner.js',

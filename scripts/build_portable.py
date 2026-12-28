@@ -24,6 +24,7 @@ JS_MODULES_ORDER: tuple[str, ...] = (
     "js/local-engine.js",
     "js/notifications.js",
     "js/charts.js",
+    "js/map.js",
     "js/views/home.js",
     "js/views/calendar.js",
     "js/views/planner.js",
@@ -65,6 +66,11 @@ def prepare_inline_sprite(svg_text: str) -> str:
     )
 
 
+def escape_style_body(css_code: str) -> str:
+    """Prevent accidental </style> termination inside inline <style>."""
+    return re.sub(r"</style", "<\\/style", css_code, flags=re.IGNORECASE)
+
+
 def escape_script_body(js_code: str) -> str:
     """Prevent accidental </script> or HTML comment termination inside inline <script>."""
     safe = re.sub(r"</script", "<\\/script", js_code, flags=re.IGNORECASE)
@@ -72,6 +78,12 @@ def escape_script_body(js_code: str) -> str:
 
 
 def build_portable_html() -> Path:
+    leaflet_css = (STANDALONE_DIR / "vendor" / "leaflet" / "leaflet.css").read_text(
+        encoding="utf-8"
+    )
+    leaflet_js = (STANDALONE_DIR / "vendor" / "leaflet" / "leaflet.js").read_text(
+        encoding="utf-8"
+    )
     tokens_css = (STANDALONE_DIR / "css" / "tokens.css").read_text(encoding="utf-8")
     app_css = (STANDALONE_DIR / "css" / "app.css").read_text(encoding="utf-8")
     icon_svg_bytes = (STANDALONE_DIR / "icons" / "icon.svg").read_bytes()
@@ -95,8 +107,9 @@ def build_portable_html() -> Path:
         + "\n\n".join(bundled_parts)
         + "\n})();\n"
     )
+    safe_leaflet_js = escape_script_body(leaflet_js)
     safe_js = escape_script_body(iife_js)
-    safe_css = re.sub(r"</style", "<\\/style", f"{tokens_css}\n\n{app_css}", flags=re.IGNORECASE)
+    safe_css = escape_style_body(f"{leaflet_css}\n\n{tokens_css}\n\n{app_css}")
 
     html = f"""<!DOCTYPE html>
 <html lang="th">
@@ -128,6 +141,9 @@ def build_portable_html() -> Path:
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
   <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
+  <script>
+{safe_leaflet_js}
+  </script>
   <script>
 {safe_js}
   </script>

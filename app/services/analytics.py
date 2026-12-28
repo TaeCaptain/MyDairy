@@ -17,11 +17,13 @@ from app.schemas import (
     AnalyticsSummary,
     CategoryBreakdownItem,
     HeatmapDayItem,
+    MapLocationSummary,
     MembershipROISummary,
     MembershipRoiOut,
     MonthlyTrendItem,
     OverallStatsSummary,
     SmartAlertItem,
+    UnpinnedLocationSummary,
     WorkoutCategory,
     get_user_zoneinfo,
 )
@@ -355,6 +357,196 @@ def _build_smart_alerts(
     return alerts
 
 
+def _build_map_location_analytics(
+    plan: MembershipPlan,
+    checkins: list[CheckIn],
+    membership_name_by_id: dict[str, str],
+) -> tuple[list[MapLocationSummary], list[UnpinnedLocationSummary]]:
+    """Aggregate pinned locations, GPS-tagged check-ins, and unpinned named locations."""
+    category_order = {cat: idx for idx, cat in enumerate(ALL_CATEGORIES)}
+
+    pin_by_name: dict[str, dict[str, Any]] = {}
+    map_groups: dict[str, dict[str, Any]] = {}
+
+    for raw_pin in plan.location_pins or []:
+        if not isinstance(raw_pin, dict):
+            continue
+        raw_name = str(raw_pin.get("name", "")).strip()
+        lat = raw_pin.get("latitude")
+        lng = raw_pin.get("longitude")
+        if not raw_name or lat is None or lng is None:
+            continue
+        norm_name = raw_name.lower()
+        if norm_name in pin_by_name:
+            continue
+        norm_lat = 0.0 if float(lat) == 0.0 else float(lat)
+        norm_lng = 0.0 if float(lng) == 0.0 else float(lng)
+        address = raw_pin.get("address")
+        clean_address = str(address).strip() if address is not None else None
+        clean_address = clean_address or None
+
+        key = f"loc:{norm_name}"
+        pin_by_name[norm_name] = {
+            "key": key,
+            "name": raw_name,
+            "latitude": norm_lat,
+            "longitude": norm_lng,
+            "address": clean_address,
+        }
+        map_groups[key] = {
+            "key": key,
+            "name": raw_name,
+            "latitude": norm_lat,
+            "longitude": norm_lng,
+            "address": clean_address,
+            "total_visits": 0,
+            "gym_visits": 0,
+            "non_gym_visits": 0,
+            "categories": defaultdict(int),
+            "membership_ids": [],
+            "membership_names": [],
+            "last_visit_date": None,
+        }
+
+    unpinned_groups: dict[str, dict[str, Any]] = {}
+
+    for c in checkins:
+        clean_loc = c.location_name.strip() if c.location_name else ""
+        norm_loc = clean_loc.lower()
+
+        target_group: dict[str, Any] | None = None
+
+        if c.latitude is not None and c.longitude is not None:
+            lat = 0.0 if float(c.latitude) == 0.0 else float(c.latitude)
+            lng = 0.0 if float(c.longitude) == 0.0 else float(c.longitude)
+            if clean_loc:
+                key = f"loc:{norm_loc}"
+                if key not in map_groups:
+                    map_groups[key] = {
+                        "key": key,
+                        "name": clean_loc,
+                        "latitude": lat,
+                        "longitude": lng,
+                        "address": None,
+                        "total_visits": 0,
+                        "gym_visits": 0,
+                        "non_gym_visits": 0,
+                        "categories": defaultdict(int),
+                        "membership_ids": [],
+                        "membership_names": [],
+                        "last_visit_date": None,
+                    }
+                target_group = map_groups[key]
+            else:
+                key = f"gps:{lat:.4f},{lng:.4f}"
+                if key not in map_groups:
+                    map_groups[key] = {
+                        "key": key,
+                        "name": "ตำแหน่ง GPS",
+                        "latitude": lat,
+                        "longitude": lng,
+                        "address": None,
+                        "total_visits": 0,
+                        "gym_visits": 0,
+                        "non_gym_visits": 0,
+                        "categories": defaultdict(int),
+                        "membership_ids": [],
+                        "membership_names": [],
+                        "last_visit_date": None,
+                    }
+                target_group = map_groups[key]
+        elif norm_loc and norm_loc in pin_by_name:
+            pin_key = pin_by_name[norm_loc]["key"]
+            target_group = map_groups[pin_key]
+        elif clean_loc:
+            if norm_loc not in unpinned_groups:
+                unpinned_groups[norm_loc] = {
+                    "name": clean_loc,
+                    "total_visits": 0,
+                    "gym_visits": 0,
+                    "non_gym_visits": 0,
+                    "last_visit_date": None,
+                }
+            ug = unpinned_groups[norm_loc]
+            ug["total_visits"] += 1
+            if c.venue_type == "gym":
+                ug["gym_visits"] += 1
+            else:
+                ug["non_gym_visits"] += 1
+            if ug["last_visit_date"] is None or c.checkin_date > ug["last_visit_date"]:
+                ug["last_visit_date"] = c.checkin_date
+            continue
+        else:
+            continue
+
+        target_group["total_visits"] += 1
+        if c.venue_type == "gym":
+            target_group["gym_visits"] += 1
+        else:
+            target_group["non_gym_visits"] += 1
+        target_group["categories"][c.category] += 1
+        if c.membership_id is not None:
+            if c.membership_id not in target_group["membership_ids"]:
+                target_group["membership_ids"].append(c.membership_id)
+            m_name = membership_name_by_id.get(c.membership_id)
+            if m_name and m_name not in target_group["membership_names"]:
+                target_group["membership_names"].append(m_name)
+        if (
+            target_group["last_visit_date"] is None
+            or c.checkin_date > target_group["last_visit_date"]
+        ):
+            target_group["last_visit_date"] = c.checkin_date
+
+    map_locations: list[MapLocationSummary] = []
+    for grp in map_groups.values():
+        cat_counts: dict[str, int] = dict(
+            sorted(
+                grp["categories"].items(),
+                key=lambda item: category_order.get(item[0], 99),
+            )
+        )
+        top_cat: WorkoutCategory | None = None
+        if cat_counts:
+            top_cat = min(
+                cat_counts.keys(),
+                key=lambda cat: (-cat_counts[cat], category_order.get(cat, 99)),
+            )  # type: ignore[assignment]
+
+        map_locations.append(
+            MapLocationSummary(
+                key=grp["key"],
+                name=grp["name"],
+                latitude=grp["latitude"],
+                longitude=grp["longitude"],
+                address=grp["address"],
+                total_visits=grp["total_visits"],
+                gym_visits=grp["gym_visits"],
+                non_gym_visits=grp["non_gym_visits"],
+                top_category=top_cat,
+                categories=cat_counts,
+                membership_ids=grp["membership_ids"],
+                membership_names=grp["membership_names"],
+                last_visit_date=grp["last_visit_date"],
+            )
+        )
+
+    map_locations.sort(key=lambda item: (-item.total_visits, item.name.lower(), item.name))
+
+    unpinned_locations = [
+        UnpinnedLocationSummary(
+            name=grp["name"],
+            total_visits=grp["total_visits"],
+            gym_visits=grp["gym_visits"],
+            non_gym_visits=grp["non_gym_visits"],
+            last_visit_date=grp["last_visit_date"],
+        )
+        for grp in unpinned_groups.values()
+    ]
+    unpinned_locations.sort(key=lambda item: (-item.total_visits, item.name.lower(), item.name))
+
+    return map_locations, unpinned_locations
+
+
 def compute_analytics_summary(
     db: Session,
     user: User,
@@ -638,6 +830,14 @@ def compute_analytics_summary(
         overall=overall_stats,
     )
 
+    # --- Map Locations & Unpinned Locations ---
+    membership_name_by_id = {m.id: m.name for m in memberships}
+    map_locations, unpinned_locations = _build_map_location_analytics(
+        plan=plan,
+        checkins=checkins,
+        membership_name_by_id=membership_name_by_id,
+    )
+
     return AnalyticsSummary(
         as_of_date=today,
         timezone=str(tz),
@@ -650,4 +850,6 @@ def compute_analytics_summary(
         heatmap_start_date=heatmap_start,
         heatmap_end_date=heatmap_end,
         smart_alerts=smart_alerts,
+        map_locations=map_locations,
+        unpinned_locations=unpinned_locations,
     )

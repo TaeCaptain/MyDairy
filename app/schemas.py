@@ -194,6 +194,40 @@ def _clean_locations(locations: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+class LocationPin(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    latitude: float = Field(..., ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float = Field(..., ge=-180.0, le=180.0, allow_inf_nan=False)
+    address: str | None = Field(default=None, max_length=240)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("name must not be blank")
+        return cleaned
+
+    @field_validator("address")
+    @classmethod
+    def strip_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+def _clean_location_pins(pins: list[LocationPin]) -> list[LocationPin]:
+    cleaned: list[LocationPin] = []
+    seen: set[str] = set()
+    for pin in pins:
+        key = pin.name.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(pin)
+    return cleaned
+
+
 class PlannedSession(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=1, max_length=64)
     weekday: int = Field(..., ge=0, le=6, description="0=Mon .. 6=Sun")
@@ -353,6 +387,7 @@ class MembershipUpdate(BaseModel):
     inactivity_alert_days: int = Field(..., ge=1, le=30)
     rest_mode_until: date | None = None
     saved_locations: list[str] | None = Field(default=None, max_length=50)
+    location_pins: list[LocationPin] | None = Field(default=None, max_length=100)
     favorites: list[FavoritePreset] | None = Field(default=None, max_length=30)
     reminder_night_before_time: str | None = Field(
         default=None,
@@ -375,6 +410,13 @@ class MembershipUpdate(BaseModel):
         if value is None:
             return None
         return _clean_locations(value)
+
+    @field_validator("location_pins")
+    @classmethod
+    def normalize_location_pins(cls, value: list[LocationPin] | None) -> list[LocationPin] | None:
+        if value is None:
+            return None
+        return _clean_location_pins(value)
 
     @model_validator(mode="after")
     def validate_date_range(self) -> MembershipUpdate:
@@ -400,6 +442,7 @@ class MembershipOut(BaseModel):
     inactivity_alert_days: int
     rest_mode_until: date | None
     saved_locations: list[str] = Field(default_factory=list)
+    location_pins: list[LocationPin] = Field(default_factory=list)
     favorites: list[FavoritePreset] = Field(default_factory=list)
     reminder_night_before_time: str = "20:00"
     reminder_same_day_lead_minutes: int = 60
@@ -425,6 +468,8 @@ class CheckInCreate(BaseModel):
     membership_id: str | None = Field(default=None, max_length=36)
     category: WorkoutCategory = "weight_training"
     location_name: str | None = Field(default=None, max_length=120)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     workout_tags: list[str] = Field(default_factory=list, max_length=20)
     duration_minutes: int | None = Field(default=None, gt=0, le=1440)
     note: str | None = Field(default=None, max_length=1000)
@@ -442,6 +487,12 @@ class CheckInCreate(BaseModel):
     def normalize_tags(cls, value: list[str]) -> list[str]:
         return _clean_tags(value)
 
+    @model_validator(mode="after")
+    def validate_coordinates_pair(self) -> CheckInCreate:
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("latitude and longitude must both be provided or both be null")
+        return self
+
 
 class CheckInUpdate(BaseModel):
     checkin_date: date | None = None
@@ -449,6 +500,8 @@ class CheckInUpdate(BaseModel):
     membership_id: str | None = Field(default=None, max_length=36)
     category: WorkoutCategory | None = None
     location_name: str | None = Field(default=None, max_length=120)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     workout_tags: list[str] | None = Field(default=None, max_length=20)
     duration_minutes: int | None = Field(default=None, gt=0, le=1440)
     note: str | None = Field(default=None, max_length=1000)
@@ -468,6 +521,16 @@ class CheckInUpdate(BaseModel):
             return None
         return _clean_tags(value)
 
+    @model_validator(mode="after")
+    def validate_coordinates_pair(self) -> CheckInUpdate:
+        lat_set = "latitude" in self.model_fields_set
+        lng_set = "longitude" in self.model_fields_set
+        if lat_set != lng_set:
+            raise ValueError("latitude and longitude must both be provided or both be null")
+        if lat_set and lng_set and (self.latitude is None) != (self.longitude is None):
+            raise ValueError("latitude and longitude must both be provided or both be null")
+        return self
+
 
 class CheckInOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -481,6 +544,8 @@ class CheckInOut(BaseModel):
     membership_name: str | None = None
     category: WorkoutCategory
     location_name: str | None
+    latitude: float | None = None
+    longitude: float | None = None
     workout_tags: list[str]
     duration_minutes: int | None
     note: str | None
@@ -728,6 +793,30 @@ class SmartAlertItem(BaseModel):
     message: str
 
 
+class MapLocationSummary(BaseModel):
+    key: str
+    name: str
+    latitude: float
+    longitude: float
+    address: str | None = None
+    total_visits: int
+    gym_visits: int
+    non_gym_visits: int
+    top_category: WorkoutCategory | None = None
+    categories: dict[str, int] = Field(default_factory=dict)
+    membership_ids: list[str] = Field(default_factory=list)
+    membership_names: list[str] = Field(default_factory=list)
+    last_visit_date: date | None = None
+
+
+class UnpinnedLocationSummary(BaseModel):
+    name: str
+    total_visits: int
+    gym_visits: int
+    non_gym_visits: int
+    last_visit_date: date | None = None
+
+
 class AnalyticsSummary(BaseModel):
     as_of_date: date
     timezone: str
@@ -740,6 +829,8 @@ class AnalyticsSummary(BaseModel):
     heatmap_start_date: date
     heatmap_end_date: date
     smart_alerts: list[SmartAlertItem]
+    map_locations: list[MapLocationSummary] = Field(default_factory=list)
+    unpinned_locations: list[UnpinnedLocationSummary] = Field(default_factory=list)
 
 
 AnalyticsSummaryOut = AnalyticsSummary
@@ -768,6 +859,7 @@ class ExportBackupOut(BaseModel):
     membership: MembershipOut
     memberships: list[GymMembershipOut] = Field(default_factory=list)
     saved_locations: list[str] = Field(default_factory=list)
+    location_pins: list[LocationPin] = Field(default_factory=list)
     favorites: list[FavoritePreset] = Field(default_factory=list)
     checkins: list[CheckInOut]
     scheduled_plans: list[ScheduledPlanOut] = Field(default_factory=list)

@@ -12,6 +12,7 @@ from app.models import CheckIn, GymMembership, MembershipPlan, User
 from app.schemas import (
     FavoritePreset,
     GymMembershipOut,
+    LocationPin,
     MembershipOut,
     PlannedSession,
     get_user_zoneinfo,
@@ -102,6 +103,7 @@ def get_or_create_membership(
             inactivity_alert_days=4,
             rest_mode_until=None,
             saved_locations=[],
+            location_pins=[],
             favorites=[],
             reminder_night_before_time="20:00",
             reminder_same_day_lead_minutes=60,
@@ -180,6 +182,7 @@ def build_membership_out(
         inactivity_alert_days=plan.inactivity_alert_days,
         rest_mode_until=plan.rest_mode_until,
         saved_locations=list(plan.saved_locations or []),
+        location_pins=[LocationPin.model_validate(p) for p in (plan.location_pins or [])],
         favorites=[FavoritePreset.model_validate(f) for f in (plan.favorites or [])],
         reminder_night_before_time=plan.reminder_night_before_time or "20:00",
         reminder_same_day_lead_minutes=(

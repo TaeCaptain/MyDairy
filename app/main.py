@@ -36,8 +36,8 @@ CONTENT_SECURITY_POLICY = (
     "script-src 'self'; "
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
     "font-src 'self' https://fonts.gstatic.com; "
-    "img-src 'self' data: blob:; "
-    "connect-src 'self'; "
+    "img-src 'self' data: blob: https://*.basemaps.cartocdn.com https://tile.openstreetmap.org https://*.tile.openstreetmap.org; "
+    "connect-src 'self' https://nominatim.openstreetmap.org; "
     "frame-ancestors 'none'; "
     "base-uri 'self'; "
     "form-action 'self'"
@@ -72,7 +72,7 @@ def create_app(db_engine: Engine | None = None) -> FastAPI:
 
     application = FastAPI(
         title=settings.APP_NAME,
-        version="2.1.0",
+        version="2.2.0",
         description="Dual-venue multi-membership gym ROI, scheduled workout plans & consistency tracker API",
         docs_url=None if is_prod else "/docs",
         redoc_url=None if is_prod else "/redoc",

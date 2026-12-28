@@ -25,6 +25,7 @@ import {
   WEEKDAYS,
 } from '../constants.js';
 import { localEngine } from '../local-engine.js';
+import { openLocationPinModal } from '../map.js';
 import { evaluateScheduledPlanReminders } from '../notifications.js';
 import {
   addDaysISO,
@@ -502,6 +503,8 @@ export function renderHomeView(container, ctx) {
         : prefs.lastNonGymCat || 'running',
     detailsOpen: false,
     location_name: '',
+    latitude: null,
+    longitude: null,
     duration_minutes: '',
     tags_raw: '',
     note: '',
@@ -608,6 +611,28 @@ export function renderHomeView(container, ctx) {
       return member ? [...(member.locations || [])] : [];
     }
     return [...(membership?.saved_locations || [])];
+  }
+
+  function findSavedPinByName(locName) {
+    const clean = String(locName || '').trim().toLowerCase();
+    if (!clean) return null;
+    const pins = membership?.location_pins || [];
+    return pins.find((p) => String(p.name || '').trim().toLowerCase() === clean) || null;
+  }
+
+  function getPinIndicatorState() {
+    const hasExplicitCoords =
+      typeof state.latitude === 'number' &&
+      Number.isFinite(state.latitude) &&
+      typeof state.longitude === 'number' &&
+      Number.isFinite(state.longitude);
+    const matchedPin = findSavedPinByName(state.location_name);
+    return {
+      hasExplicitCoords,
+      matchedPin,
+      isHighlighted: hasExplicitCoords || Boolean(matchedPin),
+      label: hasExplicitCoords ? '📍 GPS แล้ว' : matchedPin ? '📍 ปักแล้ว' : '📍 ปักหมุด',
+    };
   }
 
   function buildDefaultFavoriteLabel() {
@@ -1236,39 +1261,64 @@ export function renderHomeView(container, ctx) {
                 </div>
               </div>
 
-              <!-- Visible Branch / Location Input + Contextual Saved Chips -->
+              <!-- Visible Branch / Location Input + Compact Pin Picker Button + Contextual Saved Chips -->
+              ${(() => {
+                const pinInd = getPinIndicatorState();
+                return `
               <div class="field">
                 <label class="field-label" for="qc-location">${isGym ? 'สาขา / สถานที่ยิม' : 'สถานที่ออกกำลังกาย'}</label>
-                <div class="input-clear-wrap">
-                  <input
-                    id="qc-location"
-                    name="location_name"
-                    type="text"
-                    maxlength="120"
-                    class="input"
-                    placeholder="${
-                      isGym
-                        ? escapeHtml(
-                            selectedMember?.locations?.[0]
-                              ? `เช่น ${selectedMember.locations[0]}`
-                              : 'เช่น สาขาพระราม 9, อโศก'
-                          )
-                        : 'เช่น สวนลุมพินี, สวนเบญจกิติ, Urban Playground'
-                    }"
-                    value="${escapeHtml(state.location_name)}"
-                  />
+                <div class="qc-location-row">
+                  <div class="input-clear-wrap qc-location-input-wrap">
+                    <input
+                      id="qc-location"
+                      name="location_name"
+                      type="text"
+                      maxlength="120"
+                      class="input"
+                      placeholder="${
+                        isGym
+                          ? escapeHtml(
+                              selectedMember?.locations?.[0]
+                                ? `เช่น ${selectedMember.locations[0]}`
+                                : 'เช่น สาขาพระราม 9, อโศก'
+                            )
+                          : 'เช่น สวนลุมพินี, สวนเบญจกิติ, Urban Playground'
+                      }"
+                      value="${escapeHtml(state.location_name)}"
+                    />
+                    <button
+                      type="button"
+                      class="input-clear-btn"
+                      id="btn-clear-qc-loc"
+                      aria-label="ล้างชื่อสถานที่"
+                      style="${state.location_name ? '' : 'display: none;'}"
+                    >×</button>
+                  </div>
                   <button
                     type="button"
-                    class="input-clear-btn"
-                    id="btn-clear-qc-loc"
-                    aria-label="ล้างชื่อสถานที่"
-                    style="${state.location_name ? '' : 'display: none;'}"
-                  >×</button>
+                    class="btn-qc-pin ${pinInd.isHighlighted ? 'is-pinned' : ''}"
+                    id="btn-qc-pin-location"
+                    data-venue="${escapeHtml(state.venue_type)}"
+                    aria-pressed="${pinInd.isHighlighted}"
+                    title="ปักหมุดตำแหน่งหรือแนบพิกัด GPS"
+                  >${escapeHtml(pinInd.label)}</button>
                 </div>
+                ${
+                  pinInd.hasExplicitCoords
+                    ? `
+                  <div class="qc-gps-pill tabular-nums" id="qc-gps-pill">
+                    <span>📍 แนบพิกัด GPS: ${state.latitude.toFixed(5)}, ${state.longitude.toFixed(5)}</span>
+                    <button type="button" class="qc-gps-clear-btn" id="btn-clear-qc-coords" aria-label="ลบพิกัด GPS ที่แนบ">×</button>
+                  </div>
+                `
+                    : ''
+                }
                 <div class="location-chips-row" id="qc-location-chips">
                   ${renderLocationChipsHtml()}
                 </div>
               </div>
+                `;
+              })()}
 
               <!-- Auto-Future-Plan Mode Panel (revealed automatically when selectedDate > today) -->
               ${
@@ -1471,6 +1521,15 @@ export function renderHomeView(container, ctx) {
     }
   }
 
+  function syncPinButtonInPlace() {
+    const pinBtn = container.querySelector('#btn-qc-pin-location');
+    if (!pinBtn) return;
+    const pinInd = getPinIndicatorState();
+    pinBtn.classList.toggle('is-pinned', pinInd.isHighlighted);
+    pinBtn.setAttribute('aria-pressed', String(pinInd.isHighlighted));
+    pinBtn.textContent = pinInd.label;
+  }
+
   function bindLocationChipHandlers() {
     const chipsHost = container.querySelector('#qc-location-chips');
     if (!chipsHost) return;
@@ -1484,6 +1543,7 @@ export function renderHomeView(container, ctx) {
         if (locInput) locInput.value = state.location_name;
         const clearBtn = container.querySelector('#btn-clear-qc-loc');
         if (clearBtn) clearBtn.style.display = state.location_name ? '' : 'none';
+        syncPinButtonInPlace();
         chipsHost.innerHTML = renderLocationChipsHtml();
         bindLocationChipHandlers();
       });
@@ -1915,11 +1975,12 @@ export function renderHomeView(container, ctx) {
       syncDurationUIInPlace();
     });
 
-    // Location input + clear + contextual chips
+    // Location input + clear + pin picker + contextual chips
     container.querySelector('#qc-location')?.addEventListener('input', (e) => {
       state.location_name = e.target.value;
       const clearBtn = container.querySelector('#btn-clear-qc-loc');
       if (clearBtn) clearBtn.style.display = state.location_name ? '' : 'none';
+      syncPinButtonInPlace();
       const chipsHost = container.querySelector('#qc-location-chips');
       if (chipsHost) {
         chipsHost.innerHTML = renderLocationChipsHtml();
@@ -1936,11 +1997,80 @@ export function renderHomeView(container, ctx) {
       }
       const clearBtn = container.querySelector('#btn-clear-qc-loc');
       if (clearBtn) clearBtn.style.display = 'none';
+      syncPinButtonInPlace();
       const chipsHost = container.querySelector('#qc-location-chips');
       if (chipsHost) {
         chipsHost.innerHTML = renderLocationChipsHtml();
         bindLocationChipHandlers();
       }
+    });
+
+    container.querySelector('#btn-clear-qc-coords')?.addEventListener('click', () => {
+      state.latitude = null;
+      state.longitude = null;
+      draw();
+    });
+
+    container.querySelector('#btn-qc-pin-location')?.addEventListener('click', () => {
+      syncFormInputs();
+      const matchedPin = findSavedPinByName(state.location_name);
+      const initialLat = state.latitude ?? matchedPin?.latitude ?? null;
+      const initialLng = state.longitude ?? matchedPin?.longitude ?? null;
+
+      openLocationPinModal({
+        title: 'ปักหมุด / แนบพิกัด GPS สำหรับเช็กอิน',
+        initialName: state.location_name.trim(),
+        initialLat,
+        initialLng,
+        initialAddress: matchedPin?.address || '',
+        isExistingPin: Boolean(matchedPin),
+        showSavePinCheckbox: true,
+        defaultSaveToPins: true,
+        nameRequired: false,
+        onSave(pinData) {
+          state.latitude = pinData.latitude;
+          state.longitude = pinData.longitude;
+          if (pinData.name) {
+            state.location_name = pinData.name;
+          }
+          if (pinData.saveToPins && pinData.name) {
+            try {
+              localEngine.upsertLocationPin({
+                name: pinData.name,
+                latitude: pinData.latitude,
+                longitude: pinData.longitude,
+                address: pinData.address,
+              });
+              if (membership) {
+                membership.location_pins = localEngine.listLocationPins();
+              }
+              showToast(`📍 ปักหมุดและแนบพิกัด '${pinData.name}' พร้อมเช็กอินแล้ว`, 'success');
+            } catch (err) {
+              showToast(err?.message || 'แนบพิกัดแล้ว แต่ไม่สามารถบันทึกหมุดเก็บไว้ได้', 'error');
+            }
+          } else {
+            showToast(
+              `📍 แนบพิกัด GPS${pinData.name ? ` '${pinData.name}'` : ''} พร้อมเช็กอินแล้ว`,
+              'success'
+            );
+          }
+          draw();
+        },
+        onDelete(nameToDelete) {
+          try {
+            localEngine.deleteLocationPin(nameToDelete);
+            if (membership) {
+              membership.location_pins = localEngine.listLocationPins();
+            }
+            state.latitude = null;
+            state.longitude = null;
+            showToast(`ลบหมุด '${nameToDelete}' เรียบร้อยแล้ว`, 'info');
+            draw();
+          } catch (err) {
+            showToast(err?.message || 'ไม่สามารถลบหมุดได้', 'error');
+          }
+        },
+      });
     });
 
     bindLocationChipHandlers();
@@ -2103,6 +2233,8 @@ export function renderHomeView(container, ctx) {
         membership_id: state.venue_type === 'gym' ? selectedMember?.id ?? null : null,
         category: state.category,
         location_name: state.location_name.trim() || null,
+        latitude: state.latitude,
+        longitude: state.longitude,
         workout_tags: parseTagsInput(state.tags_raw),
         duration_minutes: durationVal ? Math.round(durationVal) : null,
         note: state.note.trim() || null,
@@ -2122,6 +2254,8 @@ export function renderHomeView(container, ctx) {
           'success'
         );
         state.location_name = '';
+        state.latitude = null;
+        state.longitude = null;
         state.duration_minutes = '';
         state.tags_raw = '';
         state.note = '';

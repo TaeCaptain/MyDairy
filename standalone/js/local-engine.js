@@ -44,6 +44,7 @@ export const localEngine = (() => {
   const MAX_SCHEDULED_PLANS_IMPORT = 5000;
   const MAX_MEMBERSHIPS = 50;
   const MAX_LOCATIONS = 50;
+  const MAX_LOCATION_PINS = 100;
   const MAX_FAVORITES = 30;
 
   // Fallback in-memory store if localStorage is blocked (e.g., restricted iframe)
@@ -150,6 +151,7 @@ export const localEngine = (() => {
       inactivity_alert_days: 4,
       rest_mode_until: null,
       saved_locations: [],
+      location_pins: [],
       favorites: [],
       reminder_night_before_time: '20:00',
       reminder_same_day_lead_minutes: 60,
@@ -212,6 +214,100 @@ export const localEngine = (() => {
       }
     }
     return cleaned;
+  }
+
+  function cloneLocationPin(pin) {
+    return {
+      name: String(pin.name),
+      latitude: pin.latitude === 0 ? 0 : Number(pin.latitude),
+      longitude: pin.longitude === 0 ? 0 : Number(pin.longitude),
+      address: pin.address ?? null,
+    };
+  }
+
+  function validateLocationPin(raw) {
+    if (!isPlainObject(raw)) {
+      throw new Error('ข้อมูลหมุดสถานที่ (location_pin) ไม่ถูกต้อง');
+    }
+    if (typeof raw.name !== 'string' || !raw.name.trim()) {
+      throw new Error('กรุณาระบุชื่อสถานที่สำหรับปักหมุด');
+    }
+    const name = raw.name.trim();
+    if (name.length > 120) {
+      throw new Error('ชื่อสถานที่ปักหมุดต้องมีความยาวไม่เกิน 120 ตัวอักษร');
+    }
+
+    const lat = parseStrictNumber(raw.latitude);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+      throw new Error('ค่าละติจูด (latitude) ต้องเป็นตัวเลขระหว่าง -90 ถึง 90');
+    }
+
+    const lng = parseStrictNumber(raw.longitude);
+    if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+      throw new Error('ค่าลองจิจูด (longitude) ต้องเป็นตัวเลขระหว่าง -180 ถึง 180');
+    }
+
+    const address = normalizeOptionalString(raw.address, 240, 'ที่อยู่สถานที่');
+
+    return {
+      name,
+      latitude: lat === 0 ? 0 : lat,
+      longitude: lng === 0 ? 0 : lng,
+      address,
+    };
+  }
+
+  function cleanLocationPins(rawList) {
+    if (rawList === null || rawList === undefined) return [];
+    if (!Array.isArray(rawList)) {
+      throw new Error('รายการหมุดสถานที่ (location_pins) ต้องเป็นรูปแบบ Array');
+    }
+    if (rawList.length > MAX_LOCATION_PINS) {
+      throw new Error(`ปักหมุดสถานที่ได้สูงสุด ${MAX_LOCATION_PINS} แห่ง`);
+    }
+    const cleaned = [];
+    const seen = new Set();
+    for (let i = 0; i < rawList.length; i += 1) {
+      let pin;
+      try {
+        pin = validateLocationPin(rawList[i]);
+      } catch (err) {
+        throw new Error(`หมุดสถานที่ลำดับที่ ${i + 1} ไม่ถูกต้อง: ${err.message}`);
+      }
+      const key = pin.name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        cleaned.push(pin);
+      }
+    }
+    return cleaned;
+  }
+
+  function parseOptionalCoordinates(rawLat, rawLng, { isImport = false } = {}) {
+    const hasLat = rawLat !== null && rawLat !== undefined && (isImport || rawLat !== '');
+    const hasLng = rawLng !== null && rawLng !== undefined && (isImport || rawLng !== '');
+
+    if (hasLat !== hasLng) {
+      throw new Error('ต้องระบุพิกัดละติจูดและลองจิจูดคู่กัน หรือเว้นว่างทั้งคู่');
+    }
+    if (!hasLat && !hasLng) {
+      return { latitude: null, longitude: null };
+    }
+
+    const lat = parseStrictNumber(rawLat);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+      throw new Error('ค่าละติจูด (latitude) ต้องเป็นตัวเลขระหว่าง -90 ถึง 90');
+    }
+
+    const lng = parseStrictNumber(rawLng);
+    if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+      throw new Error('ค่าลองจิจูด (longitude) ต้องเป็นตัวเลขระหว่าง -180 ถึง 180');
+    }
+
+    return {
+      latitude: lat === 0 ? 0 : lat,
+      longitude: lng === 0 ? 0 : lng,
+    };
   }
 
   function normalizeOptionalString(value, maxLen, fieldLabel) {
@@ -589,6 +685,11 @@ export const localEngine = (() => {
         ? cleanLocations(payload.saved_locations)
         : cleanLocations(existing?.saved_locations || []);
 
+    const locationPins =
+      payload.location_pins !== undefined
+        ? cleanLocationPins(payload.location_pins)
+        : (existing?.location_pins || []).map(cloneLocationPin);
+
     const favorites =
       payload.favorites !== undefined
         ? validateFavorites(payload.favorites, { validMembershipIds, isImport })
@@ -648,6 +749,7 @@ export const localEngine = (() => {
       inactivity_alert_days: inactivityAlertDays,
       rest_mode_until: restModeUntil,
       saved_locations: savedLocations,
+      location_pins: locationPins,
       favorites,
       reminder_night_before_time: reminderNightBeforeTime,
       reminder_same_day_lead_minutes: reminderSameDayLeadMinutes,
@@ -700,6 +802,7 @@ export const localEngine = (() => {
     }
 
     const locationName = normalizeOptionalString(payload.location_name, 120, 'ชื่อสถานที่');
+    const coords = parseOptionalCoordinates(payload.latitude, payload.longitude, { isImport });
     const workoutTags = cleanTags(payload.workout_tags);
 
     let durationMinutes = null;
@@ -742,6 +845,8 @@ export const localEngine = (() => {
       membership_id: membershipId,
       category,
       location_name: locationName,
+      latitude: coords.latitude,
+      longitude: coords.longitude,
       workout_tags: workoutTags,
       duration_minutes: durationMinutes,
       note,
@@ -969,6 +1074,7 @@ export const localEngine = (() => {
     const nextPlan = {
       ...plan,
       saved_locations: [...(plan.saved_locations || [])],
+      location_pins: (plan.location_pins || []).map(cloneLocationPin),
       favorites: (plan.favorites || []).map(cloneFavoriteItem),
       planned_sessions: (plan.planned_sessions || []).map((s) => ({ ...s })),
       reminder_night_before_time:
@@ -1016,6 +1122,10 @@ export const localEngine = (() => {
     } else {
       if (!Array.isArray(membership.saved_locations)) {
         membership = { ...membership, saved_locations: [] };
+        membershipDirty = true;
+      }
+      if (!Array.isArray(membership.location_pins)) {
+        membership = { ...membership, location_pins: [] };
         membershipDirty = true;
       }
       if (!Array.isArray(membership.favorites)) {
@@ -1140,6 +1250,18 @@ export const localEngine = (() => {
       membership_name: msId ? memberNameMap.get(msId) || null : null,
       category: item.category,
       location_name: item.location_name ?? null,
+      latitude:
+        typeof item.latitude === 'number' && Number.isFinite(item.latitude)
+          ? item.latitude === 0
+            ? 0
+            : item.latitude
+          : null,
+      longitude:
+        typeof item.longitude === 'number' && Number.isFinite(item.longitude)
+          ? item.longitude === 0
+            ? 0
+            : item.longitude
+          : null,
       workout_tags: [...(item.workout_tags || [])],
       duration_minutes: item.duration_minutes ?? null,
       note: item.note ?? null,
@@ -1208,6 +1330,7 @@ export const localEngine = (() => {
       inactivity_alert_days: membership.inactivity_alert_days,
       rest_mode_until: membership.rest_mode_until ?? null,
       saved_locations: [...(membership.saved_locations || [])],
+      location_pins: (membership.location_pins || []).map(cloneLocationPin),
       favorites: (membership.favorites || []).map(cloneFavoriteItem),
       reminder_night_before_time: membership.reminder_night_before_time || '20:00',
       reminder_same_day_lead_minutes:
@@ -1250,6 +1373,8 @@ export const localEngine = (() => {
         patch.rest_mode_until !== undefined ? patch.rest_mode_until : existing.rest_mode_until,
       saved_locations:
         patch.saved_locations !== undefined ? patch.saved_locations : existing.saved_locations,
+      location_pins:
+        patch.location_pins !== undefined ? patch.location_pins : existing.location_pins,
       favorites: patch.favorites !== undefined ? patch.favorites : existing.favorites,
       reminder_night_before_time:
         patch.reminder_night_before_time !== undefined
@@ -1508,6 +1633,42 @@ export const localEngine = (() => {
     return cloneMembershipItem(target);
   }
 
+  function listLocationPins() {
+    const { membership: plan } = ensureInitialized();
+    return (plan.location_pins || []).map(cloneLocationPin);
+  }
+
+  function upsertLocationPin(rawPin) {
+    const clean = validateLocationPin(rawPin);
+    const { membership: plan } = ensureInitialized();
+    const current = (plan.location_pins || []).map(cloneLocationPin);
+    const normKey = clean.name.toLowerCase();
+    const idx = current.findIndex((p) => p.name.toLowerCase() === normKey);
+    if (idx !== -1) {
+      current[idx] = clean;
+    } else {
+      if (current.length >= MAX_LOCATION_PINS) {
+        throw new Error(`ปักหมุดสถานที่ได้สูงสุด ${MAX_LOCATION_PINS} แห่ง`);
+      }
+      current.push(clean);
+    }
+    updateMembership({ location_pins: current });
+    return cloneLocationPin(clean);
+  }
+
+  function deleteLocationPin(name) {
+    const target = String(name || '').trim().toLowerCase();
+    if (!target) return false;
+    const { membership: plan } = ensureInitialized();
+    const current = plan.location_pins || [];
+    const next = current.filter((p) => String(p.name || '').trim().toLowerCase() !== target);
+    if (next.length !== current.length) {
+      updateMembership({ location_pins: next });
+      return true;
+    }
+    return false;
+  }
+
   // ---------------------------------------------------------------------------
   // Check-ins CRUD (v2 Multi-Membership Aware)
   // ---------------------------------------------------------------------------
@@ -1609,6 +1770,12 @@ export const localEngine = (() => {
       nextMembershipId = null;
     }
 
+    const latProvided = Object.hasOwn(patch, 'latitude');
+    const lngProvided = Object.hasOwn(patch, 'longitude');
+    if (latProvided !== lngProvided) {
+      throw new Error('ต้องระบุพิกัดละติจูดและลองจิจูดคู่กัน หรือเว้นว่างทั้งคู่');
+    }
+
     const merged = {
       checkin_date: patch.checkin_date !== undefined ? patch.checkin_date : existing.checkin_date,
       venue_type: nextVenue,
@@ -1616,6 +1783,8 @@ export const localEngine = (() => {
       category: patch.category !== undefined ? patch.category : existing.category,
       location_name:
         patch.location_name !== undefined ? patch.location_name : existing.location_name,
+      latitude: latProvided ? patch.latitude : (existing.latitude ?? null),
+      longitude: lngProvided ? patch.longitude : (existing.longitude ?? null),
       workout_tags: patch.workout_tags !== undefined ? patch.workout_tags : existing.workout_tags,
       duration_minutes:
         patch.duration_minutes !== undefined ? patch.duration_minutes : existing.duration_minutes,
@@ -2132,6 +2301,221 @@ export const localEngine = (() => {
     return alerts;
   }
 
+  function buildMapLocationAnalytics(plan, checkins, membershipNameById) {
+    const pinByName = new Map();
+    const mapGroups = new Map();
+
+    for (const rawPin of plan.location_pins || []) {
+      if (!isPlainObject(rawPin)) continue;
+      const rawName = typeof rawPin.name === 'string' ? rawPin.name.trim() : '';
+      const lat = rawPin.latitude;
+      const lng = rawPin.longitude;
+      if (
+        !rawName ||
+        typeof lat !== 'number' ||
+        !Number.isFinite(lat) ||
+        typeof lng !== 'number' ||
+        !Number.isFinite(lng)
+      ) {
+        continue;
+      }
+      const normName = rawName.toLowerCase();
+      if (pinByName.has(normName)) continue;
+
+      const normLat = lat === 0 ? 0 : lat;
+      const normLng = lng === 0 ? 0 : lng;
+      const cleanAddress =
+        rawPin.address !== null && rawPin.address !== undefined
+          ? String(rawPin.address).trim() || null
+          : null;
+
+      const key = `loc:${normName}`;
+      pinByName.set(normName, {
+        key,
+        name: rawName,
+        latitude: normLat,
+        longitude: normLng,
+        address: cleanAddress,
+      });
+      mapGroups.set(key, {
+        key,
+        name: rawName,
+        latitude: normLat,
+        longitude: normLng,
+        address: cleanAddress,
+        total_visits: 0,
+        gym_visits: 0,
+        non_gym_visits: 0,
+        categories: new Map(),
+        membership_ids: [],
+        membership_names: [],
+        last_visit_date: null,
+      });
+    }
+
+    const unpinnedGroups = new Map();
+
+    for (const c of checkins) {
+      const cleanLoc = typeof c.location_name === 'string' ? c.location_name.trim() : '';
+      const normLoc = cleanLoc.toLowerCase();
+
+      let targetGroup = null;
+      const hasCoords =
+        typeof c.latitude === 'number' &&
+        Number.isFinite(c.latitude) &&
+        typeof c.longitude === 'number' &&
+        Number.isFinite(c.longitude);
+
+      if (hasCoords) {
+        const lat = c.latitude === 0 ? 0 : c.latitude;
+        const lng = c.longitude === 0 ? 0 : c.longitude;
+        if (cleanLoc) {
+          const key = `loc:${normLoc}`;
+          if (!mapGroups.has(key)) {
+            mapGroups.set(key, {
+              key,
+              name: cleanLoc,
+              latitude: lat,
+              longitude: lng,
+              address: null,
+              total_visits: 0,
+              gym_visits: 0,
+              non_gym_visits: 0,
+              categories: new Map(),
+              membership_ids: [],
+              membership_names: [],
+              last_visit_date: null,
+            });
+          }
+          targetGroup = mapGroups.get(key);
+        } else {
+          const key = `gps:${lat.toFixed(4)},${lng.toFixed(4)}`;
+          if (!mapGroups.has(key)) {
+            mapGroups.set(key, {
+              key,
+              name: 'ตำแหน่ง GPS',
+              latitude: lat,
+              longitude: lng,
+              address: null,
+              total_visits: 0,
+              gym_visits: 0,
+              non_gym_visits: 0,
+              categories: new Map(),
+              membership_ids: [],
+              membership_names: [],
+              last_visit_date: null,
+            });
+          }
+          targetGroup = mapGroups.get(key);
+        }
+      } else if (normLoc && pinByName.has(normLoc)) {
+        const pinKey = pinByName.get(normLoc).key;
+        targetGroup = mapGroups.get(pinKey);
+      } else if (cleanLoc) {
+        if (!unpinnedGroups.has(normLoc)) {
+          unpinnedGroups.set(normLoc, {
+            name: cleanLoc,
+            total_visits: 0,
+            gym_visits: 0,
+            non_gym_visits: 0,
+            last_visit_date: null,
+          });
+        }
+        const ug = unpinnedGroups.get(normLoc);
+        ug.total_visits += 1;
+        if (c.venue_type === 'gym') {
+          ug.gym_visits += 1;
+        } else {
+          ug.non_gym_visits += 1;
+        }
+        if (ug.last_visit_date === null || c.checkin_date > ug.last_visit_date) {
+          ug.last_visit_date = c.checkin_date;
+        }
+        continue;
+      } else {
+        continue;
+      }
+
+      if (!targetGroup) continue;
+
+      targetGroup.total_visits += 1;
+      if (c.venue_type === 'gym') {
+        targetGroup.gym_visits += 1;
+      } else {
+        targetGroup.non_gym_visits += 1;
+      }
+      targetGroup.categories.set(c.category, (targetGroup.categories.get(c.category) || 0) + 1);
+      if (c.membership_id !== null && c.membership_id !== undefined) {
+        if (!targetGroup.membership_ids.includes(c.membership_id)) {
+          targetGroup.membership_ids.push(c.membership_id);
+        }
+        const mName = membershipNameById.get(c.membership_id);
+        if (mName && !targetGroup.membership_names.includes(mName)) {
+          targetGroup.membership_names.push(mName);
+        }
+      }
+      if (targetGroup.last_visit_date === null || c.checkin_date > targetGroup.last_visit_date) {
+        targetGroup.last_visit_date = c.checkin_date;
+      }
+    }
+
+    const compareMapItems = (a, b) => {
+      if (b.total_visits !== a.total_visits) return b.total_visits - a.total_visits;
+      const aLow = a.name.toLowerCase();
+      const bLow = b.name.toLowerCase();
+      if (aLow !== bLow) return aLow < bLow ? -1 : 1;
+      if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+      return 0;
+    };
+
+    const mapLocations = [];
+    for (const grp of mapGroups.values()) {
+      const sortedCatEntries = [...grp.categories.entries()].sort(
+        (a, b) => (CATEGORY_ORDER[a[0]] ?? 99) - (CATEGORY_ORDER[b[0]] ?? 99)
+      );
+      const catCounts = {};
+      for (const [cat, cnt] of sortedCatEntries) {
+        catCounts[cat] = cnt;
+      }
+
+      let topCategory = null;
+      if (sortedCatEntries.length > 0) {
+        topCategory = sortedCatEntries.reduce((best, cur) => {
+          if (cur[1] !== best[1]) return cur[1] > best[1] ? cur : best;
+          return (CATEGORY_ORDER[cur[0]] ?? 99) < (CATEGORY_ORDER[best[0]] ?? 99) ? cur : best;
+        })[0];
+      }
+
+      mapLocations.push({
+        key: grp.key,
+        name: grp.name,
+        latitude: grp.latitude,
+        longitude: grp.longitude,
+        address: grp.address,
+        total_visits: grp.total_visits,
+        gym_visits: grp.gym_visits,
+        non_gym_visits: grp.non_gym_visits,
+        top_category: topCategory,
+        categories: catCounts,
+        membership_ids: [...grp.membership_ids],
+        membership_names: [...grp.membership_names],
+        last_visit_date: grp.last_visit_date,
+      });
+    }
+    mapLocations.sort(compareMapItems);
+
+    const unpinnedLocations = [...unpinnedGroups.values()].map((grp) => ({
+      name: grp.name,
+      total_visits: grp.total_visits,
+      gym_visits: grp.gym_visits,
+      non_gym_visits: grp.non_gym_visits,
+      last_visit_date: grp.last_visit_date,
+    }));
+    unpinnedLocations.sort(compareMapItems);
+
+    return { mapLocations, unpinnedLocations };
+  }
+
   function getAnalyticsSummary(asOfDateOverride = null) {
     const {
       profile,
@@ -2426,6 +2810,13 @@ export const localEngine = (() => {
       overallStats
     );
 
+    const membershipNameById = new Map(memberships.map((m) => [m.id, m.name]));
+    const { mapLocations, unpinnedLocations } = buildMapLocationAnalytics(
+      plan,
+      checkins,
+      membershipNameById
+    );
+
     return {
       as_of_date: today,
       timezone: profile.timezone,
@@ -2438,6 +2829,8 @@ export const localEngine = (() => {
       heatmap_start_date: heatmapStart,
       heatmap_end_date: heatmapEnd,
       smart_alerts: smartAlerts,
+      map_locations: mapLocations,
+      unpinned_locations: unpinnedLocations,
     };
   }
 
@@ -2890,6 +3283,7 @@ export const localEngine = (() => {
       inactivity_alert_days: membershipFull.inactivity_alert_days,
       rest_mode_until: membershipFull.rest_mode_until,
       saved_locations: [...membershipFull.saved_locations],
+      location_pins: (membershipFull.location_pins || []).map(cloneLocationPin),
       favorites: membershipFull.favorites.map(cloneFavoriteItem),
       reminder_night_before_time: membershipFull.reminder_night_before_time || '20:00',
       reminder_same_day_lead_minutes: Number.isInteger(
@@ -2908,6 +3302,7 @@ export const localEngine = (() => {
       membership: cleanMembershipPlan,
       memberships,
       saved_locations: [...membershipFull.saved_locations],
+      location_pins: (membershipFull.location_pins || []).map(cloneLocationPin),
       favorites: membershipFull.favorites.map(cloneFavoriteItem),
       checkins,
       scheduled_plans: scheduledPlans,
@@ -3061,12 +3456,18 @@ export const localEngine = (() => {
       synthesizedV1MembershipId = synthesized.id;
     }
 
-    // 4. Validate saved_locations & favorites (top-level v2 overrides nested plan fields if provided)
+    // 4. Validate saved_locations, location_pins & favorites (top-level v2 overrides nested plan fields if provided)
     const rawSavedLocations =
       parsed.saved_locations !== undefined
         ? parsed.saved_locations
         : sanitizedMembership?.saved_locations ?? [];
     const sanitizedSavedLocations = cleanLocations(rawSavedLocations);
+
+    const rawLocationPins =
+      parsed.location_pins !== undefined
+        ? parsed.location_pins
+        : sanitizedMembership?.location_pins ?? [];
+    const sanitizedLocationPins = cleanLocationPins(rawLocationPins);
 
     const rawFavorites =
       parsed.favorites !== undefined ? parsed.favorites : sanitizedMembership?.favorites ?? [];
@@ -3176,6 +3577,7 @@ export const localEngine = (() => {
     let membershipsImported = 0;
     let favoritesImported = 0;
     let scheduledPlansImported = 0;
+    let locationPinsImported = 0;
 
     try {
       if (mode === 'replace') {
@@ -3214,11 +3616,13 @@ export const localEngine = (() => {
         const nextPlan = {
           ...basePlan,
           saved_locations: sanitizedSavedLocations,
+          location_pins: sanitizedLocationPins.map(cloneLocationPin),
           favorites: finalFavorites,
         };
         syncPlanMirrorFromMemberships(nextPlan, sanitizedMemberships);
         membershipUpdated = Boolean(sanitizedMembership || sanitizedMemberships.length > 0);
         favoritesImported = finalFavorites.length;
+        locationPinsImported = sanitizedLocationPins.length;
 
         if (sanitizedProfile) {
           storageSet(STORAGE_KEYS.PROFILE, sanitizedProfile);
@@ -3327,6 +3731,20 @@ export const localEngine = (() => {
           }
         }
 
+        // Merge location_pins (case-insensitive union by name, max 100)
+        const mergedLocationPins = (currentState.membership.location_pins || []).map(
+          cloneLocationPin
+        );
+        const pinKeys = new Set(mergedLocationPins.map((p) => p.name.toLowerCase()));
+        for (const pin of sanitizedLocationPins) {
+          const key = pin.name.toLowerCase();
+          if (!pinKeys.has(key) && mergedLocationPins.length < MAX_LOCATION_PINS) {
+            pinKeys.add(key);
+            mergedLocationPins.push(cloneLocationPin(pin));
+            locationPinsImported += 1;
+          }
+        }
+
         // Merge favorites (dedupe by id, max 30)
         const mergedFavorites = [...(currentState.membership.favorites || [])];
         const favIds = new Set(mergedFavorites.map((f) => f.id));
@@ -3360,6 +3778,7 @@ export const localEngine = (() => {
         const nextPlan = {
           ...basePlan,
           saved_locations: mergedSavedLocs,
+          location_pins: mergedLocationPins,
           favorites: mergedFavorites,
         };
         syncPlanMirrorFromMemberships(nextPlan, mergedMemberships);
@@ -3393,6 +3812,7 @@ export const localEngine = (() => {
       membershipsImported,
       favoritesImported,
       scheduledPlansImported,
+      locationPinsImported,
     };
   }
 
@@ -3426,6 +3846,8 @@ export const localEngine = (() => {
       'membership_name',
       'category',
       'location_name',
+      'latitude',
+      'longitude',
       'workout_tags',
       'duration_minutes',
       'note',
@@ -3443,6 +3865,8 @@ export const localEngine = (() => {
         sanitizeCsvCell(item.membership_name),
         item.category,
         sanitizeCsvCell(item.location_name),
+        item.latitude !== null && item.latitude !== undefined ? String(item.latitude) : '',
+        item.longitude !== null && item.longitude !== undefined ? String(item.longitude) : '',
         sanitizeCsvCell(tagsJoined),
         item.duration_minutes !== null && item.duration_minutes !== undefined
           ? String(item.duration_minutes)
@@ -3489,6 +3913,11 @@ export const localEngine = (() => {
     addSavedLocation,
     removeSavedLocation,
     addMemberLocation,
+    validateLocationPin,
+    cleanLocationPins,
+    listLocationPins,
+    upsertLocationPin,
+    deleteLocationPin,
     listCheckins,
     createCheckin,
     updateCheckin,

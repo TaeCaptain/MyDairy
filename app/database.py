@@ -126,6 +126,12 @@ def _run_lightweight_migrations(resolved_engine: Engine) -> None:
             statements.append(
                 f"ALTER TABLE membership_plans ADD COLUMN saved_locations JSON NOT NULL DEFAULT {json_default}"
             )
+        if "location_pins" not in plan_cols:
+            statements.append(
+                "ALTER TABLE membership_plans ADD COLUMN location_pins JSON NOT NULL DEFAULT '[]'::json"
+                if is_postgres
+                else "ALTER TABLE membership_plans ADD COLUMN location_pins JSON NOT NULL DEFAULT '[]'"
+            )
         if "favorites" not in plan_cols:
             statements.append(
                 f"ALTER TABLE membership_plans ADD COLUMN favorites JSON NOT NULL DEFAULT {json_default}"
@@ -145,6 +151,18 @@ def _run_lightweight_migrations(resolved_engine: Engine) -> None:
             statements.append(
                 "ALTER TABLE checkins ADD COLUMN membership_id VARCHAR(36) NULL "
                 "REFERENCES gym_memberships(id) ON DELETE SET NULL"
+            )
+        if "latitude" not in checkin_cols:
+            statements.append(
+                "ALTER TABLE checkins ADD COLUMN latitude DOUBLE PRECISION NULL"
+                if is_postgres
+                else "ALTER TABLE checkins ADD COLUMN latitude REAL NULL"
+            )
+        if "longitude" not in checkin_cols:
+            statements.append(
+                "ALTER TABLE checkins ADD COLUMN longitude DOUBLE PRECISION NULL"
+                if is_postgres
+                else "ALTER TABLE checkins ADD COLUMN longitude REAL NULL"
             )
 
         existing_indexes = {idx["name"] for idx in inspector.get_indexes("checkins")}

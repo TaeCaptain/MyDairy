@@ -10,6 +10,7 @@
 import { renderRoiTrendChartSvg } from '../charts.js';
 import { CATEGORIES, CATEGORY_MAP, COMMON_TIMEZONES } from '../constants.js';
 import { localEngine } from '../local-engine.js';
+import { mountStatsWorkoutMap, openLocationPinModal } from '../map.js';
 import {
   addDaysISO,
   closeModal,
@@ -24,12 +25,68 @@ import {
 } from '../utils.js';
 
 const COMMON_CURRENCIES = ['THB', 'USD', 'SGD', 'EUR', 'GBP', 'JPY'];
+let activeStatsMapController = null;
 
 export function renderStatsView(container, ctx) {
   const { summary, membership, profile, pendingAction, onRefresh } = ctx;
   const membershipsRoi = summary.memberships_roi || [];
   const allMemberships = ctx.memberships || membership?.memberships || [];
   const todayIso = getTodayISO(profile?.timezone);
+  const locationPins = membership?.location_pins || [];
+  const pinByLowerName = new Map(
+    locationPins.map((p) => [String(p.name || '').trim().toLowerCase(), p])
+  );
+
+  function cleanupActiveMap() {
+    if (activeStatsMapController) {
+      activeStatsMapController.destroy();
+      activeStatsMapController = null;
+    }
+  }
+
+  function openPinModalForLocation(locName = '', fallbackLoc = null) {
+    const cleanName = String(locName || '').trim();
+    const existingPin = cleanName ? pinByLowerName.get(cleanName.toLowerCase()) || null : null;
+    const initialLat =
+      existingPin?.latitude ??
+      (typeof fallbackLoc?.latitude === 'number' ? fallbackLoc.latitude : null);
+    const initialLng =
+      existingPin?.longitude ??
+      (typeof fallbackLoc?.longitude === 'number' ? fallbackLoc.longitude : null);
+    const initialAddress = existingPin?.address ?? fallbackLoc?.address ?? '';
+
+    openLocationPinModal({
+      initialName: existingPin?.name || cleanName,
+      initialLat,
+      initialLng,
+      initialAddress,
+      isExistingPin: Boolean(existingPin),
+      nameRequired: true,
+      onSave(pinData) {
+        try {
+          localEngine.upsertLocationPin({
+            name: pinData.name,
+            latitude: pinData.latitude,
+            longitude: pinData.longitude,
+            address: pinData.address,
+          });
+          showToast(`📍 ปักหมุด '${pinData.name}' เรียบร้อยแล้ว!`, 'success');
+          onRefresh();
+        } catch (err) {
+          showToast(err?.message || 'ไม่สามารถบันทึกหมุดสถานที่ได้', 'error');
+        }
+      },
+      onDelete(nameToDelete) {
+        try {
+          localEngine.deleteLocationPin(nameToDelete);
+          showToast(`ลบหมุด '${nameToDelete}' เรียบร้อยแล้ว`, 'info');
+          onRefresh();
+        } catch (err) {
+          showToast(err?.message || 'ไม่สามารถลบหมุดสถานที่ได้', 'error');
+        }
+      },
+    });
+  }
 
   const state = {
     selectedChartMemberId:
@@ -578,7 +635,21 @@ export function renderStatsView(container, ctx) {
           ${
             branches.length > 0
               ? branches
-                  .map((b) => `<span class="branch-tag">${escapeHtml(b)}</span>`)
+                  .map((b) => {
+                    const isPinned = pinByLowerName.has(String(b).trim().toLowerCase());
+                    return `
+                      <span class="branch-tag branch-tag-with-pin">
+                        <span>${escapeHtml(b)}</span>
+                        <button
+                          type="button"
+                          class="chip-pin-btn ${isPinned ? 'is-pinned' : ''}"
+                          data-pin-location="${escapeHtml(b)}"
+                          title="${isPinned ? 'แก้ไขหมุดบนแผนที่' : 'ปักหมุดบนแผนที่'}"
+                          aria-label="${isPinned ? 'แก้ไขหมุด' : 'ปักหมุด'} ${escapeHtml(b)}"
+                        >📍</button>
+                      </span>
+                    `;
+                  })
                   .join('')
               : `<span class="text-xs text-muted">ยังไม่ได้เพิ่มสาขา</span>`
           }
@@ -588,10 +659,13 @@ export function renderStatsView(container, ctx) {
   }
 
   function draw() {
+    cleanupActiveMap();
     const overall = summary.overall_stats;
     const total = overall.total_workouts || 0;
     const gymPct = total > 0 ? Math.round((overall.gym_workouts / total) * 100) : 0;
     const nonGymPct = total > 0 ? 100 - gymPct : 0;
+    const mapLocations = summary.map_locations || [];
+    const unpinnedLocations = summary.unpinned_locations || [];
 
     const selectedChartRoi =
       membershipsRoi.find((r) => r.membership_id === state.selectedChartMemberId) ||
@@ -700,6 +774,55 @@ export function renderStatsView(container, ctx) {
               </button>
             </div>
           `
+          }
+        </section>
+
+        <!-- 1.5. Interactive Workout Locations Map (v2.2) -->
+        <section class="card workout-map-card" id="workout-map-card" aria-labelledby="workout-map-heading">
+          <div class="card-header" style="margin-bottom: var(--space-3);">
+            <div>
+              <div class="row-inline" style="flex-wrap: wrap;">
+                <h2 id="workout-map-heading" class="card-title">🗺️ แผนที่สถานที่ออกกำลังกาย (Workout Map)</h2>
+                <span class="token-pill tabular-nums" data-venue="gym">ปักหมุด ${formatNumber(mapLocations.length)} แห่ง</span>
+              </div>
+              <p class="card-subtitle">สำรวจทุกยิมและสถานที่ออกกำลังกายของคุณ พร้อมจำนวนครั้งและลิงก์นำทาง Apple / Google Maps</p>
+            </div>
+            <button type="button" class="btn btn-teal-outline btn-sm" id="btn-add-location-pin">
+              <span>📍 ปักหมุดสถานที่</span>
+            </button>
+          </div>
+
+          <div id="stats-workout-map-host"></div>
+
+          ${
+            unpinnedLocations.length > 0
+              ? `
+            <div class="unpinned-strip-box">
+              <div class="unpinned-strip-header">
+                <span class="text-xs" style="font-weight: var(--weight-semibold); color: var(--ink-primary);">
+                  📍 สถานที่จากประวัติที่ยังไม่ได้ปักหมุด (${formatNumber(unpinnedLocations.length)})
+                </span>
+                <span class="text-xs text-muted">แตะเพื่อปักหมุด — ประวัติเดิมชื่อเดียวกันจะขึ้นแผนที่ทันที</span>
+              </div>
+              <div class="unpinned-chips-wrap">
+                ${unpinnedLocations
+                  .map(
+                    (u) => `
+                  <button
+                    type="button"
+                    class="unpinned-chip-btn"
+                    data-pin-location="${escapeHtml(u.name)}"
+                  >
+                    <span>📍 ${escapeHtml(u.name)}</span>
+                    <span class="unpinned-chip-count tabular-nums">${formatNumber(u.total_visits)} ครั้ง</span>
+                  </button>
+                `
+                  )
+                  .join('')}
+              </div>
+            </div>
+          `
+              : ''
           }
         </section>
 
@@ -865,11 +988,19 @@ export function renderStatsView(container, ctx) {
               savedNonGymLocations.length === 0
                 ? `<p class="text-xs text-muted" style="margin: 4px 0 0;">ยังไม่มีสถานที่นอกยิมที่บันทึกไว้ — พิมพ์ชื่อสถานที่ด้านบนเพื่อเพิ่ม</p>`
                 : savedNonGymLocations
-                    .map(
-                      (loc) => `
+                    .map((loc) => {
+                      const isPinned = pinByLowerName.has(String(loc).trim().toLowerCase());
+                      return `
                   <span class="chip-removable" data-venue="non_gym">
                     ${iconSvg('icon-pin', 'icon-sm')}
                     <span>${escapeHtml(loc)}</span>
+                    <button
+                      type="button"
+                      class="chip-pin-btn ${isPinned ? 'is-pinned' : ''}"
+                      data-pin-location="${escapeHtml(loc)}"
+                      title="${isPinned ? 'แก้ไขหมุดบนแผนที่' : 'ปักหมุดบนแผนที่'}"
+                      aria-label="${isPinned ? 'แก้ไขหมุด' : 'ปักหมุด'} ${escapeHtml(loc)}"
+                    >📍</button>
                     <button
                       type="button"
                       class="chip-remove-x"
@@ -877,8 +1008,8 @@ export function renderStatsView(container, ctx) {
                       aria-label="ลบสถานที่ ${escapeHtml(loc)}"
                     >×</button>
                   </span>
-                `
-                    )
+                `;
+                    })
                     .join('')
             }
           </div>
@@ -1039,6 +1170,31 @@ export function renderStatsView(container, ctx) {
   }
 
   function bindEvents() {
+    // Interactive Workout Map (v2.2)
+    const mapHost = container.querySelector('#stats-workout-map-host');
+    if (mapHost) {
+      activeStatsMapController = mountStatsWorkoutMap(mapHost, {
+        mapLocations: summary.map_locations || [],
+        unpinnedLocations: summary.unpinned_locations || [],
+        memberships: allMemberships,
+        onEditPin(loc) {
+          const isGpsOnly = String(loc.key || '').startsWith('gps:');
+          openPinModalForLocation(isGpsOnly ? '' : loc.name, loc);
+        },
+      });
+    }
+
+    container.querySelector('#btn-add-location-pin')?.addEventListener('click', () => {
+      openPinModalForLocation('');
+    });
+
+    container.querySelectorAll('[data-pin-location]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const locName = btn.getAttribute('data-pin-location') || '';
+        openPinModalForLocation(locName);
+      });
+    });
+
     // Chart Member Switcher
     container.querySelectorAll('[data-chart-member]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1185,6 +1341,9 @@ export function renderStatsView(container, ctx) {
         if (result.scheduledPlansImported > 0) {
           parts.push(`แผนล่วงหน้า ${formatNumber(result.scheduledPlansImported)} รายการ`);
         }
+        if (result.locationPinsImported > 0) {
+          parts.push(`หมุดสถานที่ ${formatNumber(result.locationPinsImported)} แห่ง`);
+        }
         const skipSuffix =
           result.skippedCount > 0
             ? ` (ข้ามซ้ำ ${formatNumber(result.skippedCount)})`
@@ -1220,4 +1379,6 @@ export function renderStatsView(container, ctx) {
   if (pendingAction?.openAddMembership) {
     openMembershipModal(null);
   }
+
+  return cleanupActiveMap;
 }

@@ -323,15 +323,20 @@ export function showToast(message, type = 'info', durationMs = 3800) {
 let activeModalCleanup = null;
 
 export function closeModal() {
+  const cleanup = activeModalCleanup;
+  activeModalCleanup = null;
+  if (typeof cleanup === 'function') {
+    try {
+      cleanup();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
   const root = document.getElementById('modal-root');
   if (root) root.innerHTML = '';
-  if (typeof activeModalCleanup === 'function') {
-    activeModalCleanup();
-    activeModalCleanup = null;
-  }
 }
 
-export function openModal({ title, bodyHtml, onMount }) {
+export function openModal({ title, bodyHtml, onMount, onClose }) {
   closeModal();
   const root = document.getElementById('modal-root');
   if (!root) return;
@@ -355,7 +360,16 @@ export function openModal({ title, bodyHtml, onMount }) {
     if (e.key === 'Escape') closeModal();
   };
   document.addEventListener('keydown', onKeyDown);
-  activeModalCleanup = () => document.removeEventListener('keydown', onKeyDown);
+  let mountCleanup = null;
+  activeModalCleanup = () => {
+    document.removeEventListener('keydown', onKeyDown);
+    if (typeof mountCleanup === 'function') {
+      mountCleanup();
+    }
+    if (typeof onClose === 'function') {
+      onClose();
+    }
+  };
 
   closeBtn?.addEventListener('click', closeModal);
   backdrop?.addEventListener('click', (e) => {
@@ -363,7 +377,10 @@ export function openModal({ title, bodyHtml, onMount }) {
   });
 
   if (typeof onMount === 'function') {
-    onMount(root.querySelector('.modal-panel'));
+    const maybeCleanup = onMount(root.querySelector('.modal-panel'));
+    if (typeof maybeCleanup === 'function') {
+      mountCleanup = maybeCleanup;
+    }
   }
 
   const firstFocusable = root.querySelector('input, select, textarea, button[type="submit"]');

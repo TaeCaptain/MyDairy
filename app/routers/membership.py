@@ -53,6 +53,9 @@ def update_membership(
     if "saved_locations" in payload.model_fields_set and payload.saved_locations is not None:
         plan.saved_locations = payload.saved_locations
 
+    if "location_pins" in payload.model_fields_set and payload.location_pins is not None:
+        plan.location_pins = [pin.model_dump() for pin in payload.location_pins]
+
     if (
         "reminder_night_before_time" in payload.model_fields_set
         and payload.reminder_night_before_time is not None

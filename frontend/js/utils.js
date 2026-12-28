@@ -68,8 +68,8 @@ export function formatDurationShort(minutes) {
 }
 
 /**
- * Build a complete PUT /api/v1/membership payload preserving v2 & v2.1 fields
- * (saved_locations, favorites, reminder_night_before_time, reminder_same_day_lead_minutes).
+ * Build a complete PUT /api/v1/membership payload preserving v2, v2.1, & v2.2 fields
+ * (saved_locations, location_pins, favorites, reminder_night_before_time, reminder_same_day_lead_minutes).
  */
 export function buildMembershipUpdatePayload(membership, overrides = {}) {
   return {
@@ -85,6 +85,7 @@ export function buildMembershipUpdatePayload(membership, overrides = {}) {
     inactivity_alert_days: membership?.inactivity_alert_days ?? 4,
     rest_mode_until: membership?.rest_mode_until ?? null,
     saved_locations: membership?.saved_locations || [],
+    location_pins: Array.isArray(membership?.location_pins) ? membership.location_pins : [],
     favorites: membership?.favorites || [],
     reminder_night_before_time: membership?.reminder_night_before_time || '20:00',
     reminder_same_day_lead_minutes:
@@ -320,22 +321,28 @@ export function showToast(message, type = 'info', durationMs = 3600, options = n
 let activeModalCleanup = null;
 
 export function closeModal() {
+  if (typeof activeModalCleanup === 'function') {
+    const cleanup = activeModalCleanup;
+    activeModalCleanup = null;
+    try {
+      cleanup();
+    } catch {
+      // Ignore cleanup errors on already-detached nodes
+    }
+  }
   const root = document.getElementById('modal-root');
   if (root) root.innerHTML = '';
-  if (typeof activeModalCleanup === 'function') {
-    activeModalCleanup();
-    activeModalCleanup = null;
-  }
 }
 
-export function openModal({ title, bodyHtml, onMount }) {
+export function openModal({ title, bodyHtml, onMount, onClose, panelClass = '' }) {
   closeModal();
   const root = document.getElementById('modal-root');
   if (!root) return;
 
+  const extraClass = panelClass ? ` ${escapeHtml(panelClass)}` : '';
   root.innerHTML = `
     <div class="modal-backdrop" data-modal-backdrop="true">
-      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-heading">
+      <div class="modal-panel${extraClass}" role="dialog" aria-modal="true" aria-labelledby="modal-title-heading">
         <div class="modal-header">
           <h2 id="modal-title-heading" class="modal-title">${escapeHtml(title)}</h2>
           <button type="button" class="btn btn-ghost btn-icon" data-modal-close="true" aria-label="ปิดหน้าต่าง">✕</button>
@@ -352,7 +359,17 @@ export function openModal({ title, bodyHtml, onMount }) {
     if (e.key === 'Escape') closeModal();
   };
   document.addEventListener('keydown', onKeyDown);
-  activeModalCleanup = () => document.removeEventListener('keydown', onKeyDown);
+
+  let mountCleanup = null;
+  activeModalCleanup = () => {
+    document.removeEventListener('keydown', onKeyDown);
+    if (typeof mountCleanup === 'function') {
+      mountCleanup();
+    }
+    if (typeof onClose === 'function') {
+      onClose();
+    }
+  };
 
   closeBtn?.addEventListener('click', closeModal);
   backdrop?.addEventListener('click', (e) => {
@@ -360,7 +377,10 @@ export function openModal({ title, bodyHtml, onMount }) {
   });
 
   if (typeof onMount === 'function') {
-    onMount(root.querySelector('.modal-panel'));
+    const maybeCleanup = onMount(root.querySelector('.modal-panel'));
+    if (typeof maybeCleanup === 'function') {
+      mountCleanup = maybeCleanup;
+    }
   }
 
   const firstFocusable = root.querySelector('input, select, textarea, button[type="submit"]');

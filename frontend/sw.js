@@ -1,6 +1,6 @@
 /* MyGym Diary — Service Worker (App Shell Cache + Network-First API) */
 
-const CACHE_NAME = 'mygym-diary-shell-v2-1';
+const CACHE_NAME = 'mygym-diary-shell-v2-2';
 
 const APP_SHELL_ASSETS = [
   '/',
@@ -8,6 +8,8 @@ const APP_SHELL_ASSETS = [
   '/manifest.webmanifest',
   '/css/tokens.css',
   '/css/app.css',
+  '/vendor/leaflet/leaflet.css',
+  '/vendor/leaflet/leaflet.js',
   '/icons/icon.svg',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
@@ -18,6 +20,7 @@ const APP_SHELL_ASSETS = [
   '/js/api.js',
   '/js/notifications.js',
   '/js/charts.js',
+  '/js/map.js',
   '/js/views/auth.js',
   '/js/views/home.js',
   '/js/views/calendar.js',
